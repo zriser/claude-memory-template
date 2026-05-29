@@ -285,6 +285,35 @@ if [[ -n "$GH_USER" ]]; then
   fi
 fi
 
+# ── Link Claude Code commands & agents to the vault ───────────────────────────
+# Keeps custom slash commands and subagents version-controlled in the vault.
+# ~/.claude/{commands,agents} become symlinks into $VAULT/.claude, so a machine
+# rebuild is just: clone the vault + re-run this script.
+step "Claude Code commands & agents"
+CLAUDE_DIR="$HOME/.claude"
+mkdir -p "$VAULT/.claude/commands" "$VAULT/.claude/agents"
+if [[ -e "$CLAUDE_DIR" || ! -e "$CLAUDE_DIR" ]]; then
+  mkdir -p "$CLAUDE_DIR"
+  for sub in commands agents; do
+    LINK="$CLAUDE_DIR/$sub"; TARGET="$VAULT/.claude/$sub"
+    if [[ -L "$LINK" ]]; then
+      if [[ "$(readlink -f "$LINK")" == "$(readlink -f "$TARGET")" ]]; then
+        skip "~/.claude/$sub already linked"
+      else
+        warn "~/.claude/$sub points elsewhere ($(readlink "$LINK")) — leaving as-is"
+      fi
+    elif [[ -d "$LINK" ]]; then
+      if [[ -z "$(ls -A "$LINK" 2>/dev/null)" ]]; then
+        rmdir "$LINK" && ln -s "$TARGET" "$LINK" && ok "linked ~/.claude/$sub → vault"
+      else
+        warn "~/.claude/$sub has files — move them into $TARGET, then: ln -sfn $TARGET $LINK"
+      fi
+    else
+      ln -s "$TARGET" "$LINK" && ok "linked ~/.claude/$sub → vault"
+    fi
+  done
+fi
+
 # ── Merge hooks into settings.json ────────────────────────────────────────────
 SETTINGS="$HOME/.claude/settings.json"
 SNIPPET="$VAULT/hooks/settings-snippet.json"
