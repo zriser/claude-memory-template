@@ -25,8 +25,9 @@ claude-memory-curate.timer (after the 02:30 compile).
   curate.py --commit-only   commit the pipeline's paths, no agent, never pushes
                             (the nightly compile unit runs this as ExecStopPost)
 
-Pushing: only when the vault has an `origin` remote, and never when
-CLAUDE_MEMORY_NO_PUSH=1.
+Pushing: OFF by default. Only with CLAUDE_MEMORY_PUSH=1 and an `origin`
+remote, and never to an origin whose URL names claude-memory-template (a
+plain clone of the public template would otherwise publish your notes).
 """
 
 from __future__ import annotations
@@ -161,14 +162,18 @@ def reap_stale_lock() -> None:
 
 _SAFE_STDERR_PREFIXES = ("── PII guard", "pattern on .pii-denylist line ",
                          "pattern on .pii-denylist.example line ", "fatal: ", "error: ",
-                         "Move the value", "Deliberate override", "note: ")
+                         "Move the value", "Deliberate override", "note: ", "Fix them: ")
+# The guard's "pattern N invalid" lines carry a line number and nothing else.
+_SAFE_STDERR_EXACT = r"pattern \d+ invalid"
 
 
 def safe_commit_stderr(stderr: str) -> str:
     """The lines of a failed commit's stderr that can't carry staged content or a
     denylist value. Everything else is counted, never logged (a hook may echo either)."""
     lines = (stderr or "").splitlines()
-    keep = [ln for ln in lines if ln.startswith(_SAFE_STDERR_PREFIXES)]
+    import re as _re
+    keep = [ln for ln in lines
+            if ln.startswith(_SAFE_STDERR_PREFIXES) or _re.fullmatch(_SAFE_STDERR_EXACT, ln)]
     dropped = len([ln for ln in lines if ln.strip()]) - len(keep)
     if dropped:
         keep.append(f"({dropped} other stderr line(s) not logged; run `git commit` in the vault to see them)")
@@ -213,8 +218,8 @@ def commit_and_push(push: bool = True, label: str = "weekly curation") -> None:
         if not push:
             logging.info(f"{label}: committed (not pushed; the weekly run pushes).")
             return
-        if os.environ.get("CLAUDE_MEMORY_NO_PUSH") == "1":
-            logging.info(f"{label}: committed (not pushed: CLAUDE_MEMORY_NO_PUSH=1).")
+        if os.environ.get("CLAUDE_MEMORY_PUSH") != "1":
+            logging.info(f"{label}: committed (not pushed: set CLAUDE_MEMORY_PUSH=1 to push).")
             return
         remote = subprocess.run(
             ["git", "remote", "get-url", "origin"], cwd=str(VAULT),
@@ -222,6 +227,12 @@ def commit_and_push(push: bool = True, label: str = "weekly curation") -> None:
         )
         if remote.returncode != 0:
             logging.info(f"{label}: committed (no `origin` remote, nothing to push).")
+            return
+        if "claude-memory-template" in remote.stdout.lower():
+            logging.error(
+                f"{label}: committed, NOT pushed: `origin` is the public template "
+                "repo. Point origin at your own PRIVATE repo to push your notes."
+            )
             return
         p = subprocess.run(
             ["git", "push"], cwd=str(VAULT), capture_output=True, text=True, timeout=300
