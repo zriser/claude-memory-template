@@ -29,7 +29,7 @@ This captures it automatically, keeps it tidy, and makes it searchable.
 ```
   Claude Code session
         │ SessionStart ──► session-start.py ──► context injected (≤ 9.5 KB)
-        │ PreToolUse   ──► pretooluse-pii-guard.py (Write|Edit into the vault)
+        │ PreToolUse   ──► pretooluse-pii-guard.py (Write|Edit|MultiEdit into the vault)
         │ PreCompact   ──► pre-compact-backup.py ──► sessions/backup-*.jsonl
         │ SessionEnd   ──► flush.py (background) ──┐
         ▼                                           │
@@ -40,7 +40,8 @@ This captures it automatically, keeps it tidy, and makes it searchable.
                  archive-mover.py, curate.py --commit-only (nightly git commit)
   09:00 daily:   check-capture-gap.py ──► ALERT-capture-gap.md
                  archive-mover.py; check-vault-drift.py ──► ALERT-vault-drift.md
-  Sun 03:30:     curate.py ──► duplicate merges, orphans, links ──► commit (+ push)
+  Sun 03:30:     curate.py ──► duplicate merges, orphans, links ──► commit
+                 (+ push, only with CLAUDE_MEMORY_PUSH=1)
 ```
 
 **Capture.** Claude Code passes the `SessionEnd` hook a JSON payload on stdin
@@ -58,10 +59,12 @@ updates MEMORY.md and `wiki/index.md`, appends structural facts to the
 structure map's `## Learned (auto)`, and stamps `supersedes:` /
 `superseded-by:` / `valid-until:` when a new note replaces an old one.
 
-**Inject.** At session start, `session-start.py` builds the brief. Pipeline
-alerts and the pickup count are never trimmed; the rest shrinks in this order
-when over budget: Active Projects, Recent Session Logs, Structure Map, Memory
-Index, Working Notes.
+**Inject.** At session start, `session-start.py` builds the brief. When it is
+over budget, sections shrink in this order: Active Projects, Recent Session
+Logs, Structure Map, Memory Index, Working Notes. Pipeline alerts and the
+pickup count are kept whole unless they alone exceed the budget; then the
+lowest-priority sections are cut first, alerts last, each with a
+`[trimmed …]` marker, so the brief never exceeds the budget.
 
 **Feedback-loop guards.** Every Claude session the pipeline starts carries
 `CLAUDE_MEMORY_PIPELINE=1` and a `[claude-memory-pipeline]` first line;
@@ -89,8 +92,17 @@ git clone git@github.com:your-org/claude-memory.git ~/claude-memory
 cd ~/claude-memory
 ```
 
+> **Warning: use your own PRIVATE repo.** Your vault will hold your notes,
+> decisions and session extracts. Never push it to this public template or
+> to a public fork. The pipeline commits locally and **never pushes unless you
+> set `CLAUDE_MEMORY_PUSH=1`** in `~/.config/claude-memory/env`, and even then
+> it refuses an `origin` that is the public template. If you cloned the
+> template directly, repoint it first:
+> `git remote set-url origin git@github.com:<you>/<your-private-repo>.git`.
+
 `~/claude-memory` is the default everywhere. Another location works too —
-setup rewrites the paths for you — as long as the path has no spaces.
+setup rewrites the paths for you — as long as the path has no spaces, `&`,
+`|` or newlines.
 
 ### 2. Run setup
 
@@ -125,7 +137,7 @@ any event already wired to this vault). The generic version, with
 | `SessionStart` | `session-start.py` — injects the brief |
 | `PreCompact` | `pre-compact-backup.py` — backs up the transcript |
 | `SessionEnd` | `flush.py` in the background, payload piped on stdin, `ANTHROPIC_API_KEY` unset |
-| `PreToolUse` (`Write\|Edit`) | `pretooluse-pii-guard.py` — denies BLOCK-pattern writes into the vault |
+| `PreToolUse` (`Write\|Edit\|MultiEdit`) | `pretooluse-pii-guard.py` — denies BLOCK-pattern writes into the vault |
 
 Never wire `flush.py` to the `Stop` hook: Stop fires after every assistant
 turn, so a long session would start dozens of concurrent flushes.
@@ -232,12 +244,12 @@ Settings come from the environment, else from `~/.config/claude-memory/env`
 | `CLAUDE_MEMORY_CONTEXT_BUDGET` | `9500` | Session brief budget, bytes |
 | `CLAUDE_MEMORY_RECENT_DAYS` | `3` | Days of daily logs in the brief |
 | `CLAUDE_MEMORY_BACKUP_KEEP_DAYS` | `30` | Delete transcript backups after N days (0 = keep) |
-| `CLAUDE_MEMORY_PRUNE_DAILY_DAYS` | `60` | Delete *compiled* daily logs after N days (0 = keep) |
+| `CLAUDE_MEMORY_PRUNE_DAILY_DAYS` | `60` | Delete *compiled* daily logs after N days, only once git has them committed unchanged (0 = keep) |
 | `OLLAMA_HOST` | off | Ollama server for embeddings and Tier 0 |
 | `CLAUDE_MEMORY_OLLAMA` | off | `auto` probes for Ollama; `off` forces it off even with `OLLAMA_HOST` set |
 | `CLAUDE_MEMORY_EMBED_MODEL` | `nomic-embed-text` | Embedding model |
 | `CLAUDE_MEMORY_LOCAL_MODEL`, `CLAUDE_MEMORY_LOCAL_NUM_CTX`, `CLAUDE_MEMORY_LOCAL_TIMEOUT` | `gpt-oss:20b`, `16384`, `600` | `flush.py --local` (Tier 0) |
-| `CLAUDE_MEMORY_NO_PUSH` | `0` | `1` = curation never pushes (it only pushes when `origin` exists) |
+| `CLAUDE_MEMORY_PUSH` | `0` | `1` = the weekly curation also pushes to `origin` (your **private** repo); never pushes to the public template |
 | `CLAUDE_MEMORY_PROJECTS_DIR` | off | Folder of repos for the weekly repo audit |
 | `CLAUDE_MEMORY_REPO_AUDIT_LLM` | `0` | `1` = also ask the repo-auditor agent for a verdict per repo |
 | `CLAUDE_MEMORY_WORKER` | — | Set by an orchestrator in a disposable worker's env: no context, never captured |
@@ -272,7 +284,7 @@ brain/{people,vendors,decisions,architecture,ops,concepts,reference,mcp-servers,
 patterns/  mistakes/  wiki/          durable notes (compiled + hand-written)
 work/active/  work/archive/YYYY/     project status, lifecycle-managed
 work/working/  work/pickup/          per-project scratchpads, saved resume points
-daily/                               raw extracts (pruned 60 days after compile)
+daily/                               raw extracts (pruned 60 days after compile, once committed)
 sessions/                            logs, human session summaries, backups (gitignored)
 raw/  dropzone/  dashboard/  templates/   sources, transit, Obsidian views, note templates
 scripts/ (+ systemd/, tests/, windows-hooks/)   the pipeline
