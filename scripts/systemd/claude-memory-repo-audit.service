@@ -1,0 +1,9 @@
+[Unit]
+Description=claude-memory: weekly repo audit (optional; needs CLAUDE_MEMORY_PROJECTS_DIR)
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/claude-memory/env
+ExecStart=@PYTHON@ @VAULT@/scripts/repo-audit.py
+Nice=10
+IOSchedulingClass=idle

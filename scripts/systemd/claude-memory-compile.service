@@ -1,0 +1,21 @@
+[Unit]
+Description=claude-memory: nightly compile of daily logs into notes
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/claude-memory/env
+# Tells compile.py the unit refreshes the embeddings index itself (the second
+# ExecStart), so compile doesn't start a detached copy the oneshot teardown
+# could kill mid-write.
+Environment=CLAUDE_MEMORY_EMBED_BY_UNIT=1
+# 02:30: no interactive session is open, so Tier 1 subscription auth doesn't
+# collide with one. compile.py is a no-op when nothing is uncompiled.
+ExecStart=@PYTHON@ @VAULT@/scripts/compile.py
+# Its own ExecStart so it can't be reaped early and a failure shows in the unit
+# status. Exits 0 with a notice when Ollama is not configured.
+ExecStart=@PYTHON@ @VAULT@/scripts/embed.py index
+# Commit what the pipeline wrote (fixed paths only, never pushes), so the
+# uncommitted window is a day, not a week. Runs even when compile failed.
+ExecStopPost=-@PYTHON@ @VAULT@/scripts/curate.py --commit-only
+Nice=10
+IOSchedulingClass=idle

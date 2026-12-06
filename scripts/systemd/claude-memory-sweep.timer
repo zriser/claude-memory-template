@@ -1,0 +1,14 @@
+[Unit]
+Description=claude-memory: sweep every 30 minutes
+
+[Timer]
+# Monotonic schedule (not OnCalendar): the first fire is 30 min after the
+# timer starts, never immediately, so enabling it never races a manual backfill.
+OnActiveSec=30min
+OnUnitActiveSec=30min
+# Catch up one missed run if the machine was asleep when it was due.
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=claude-memory: weekly curation Sundays 03:30 (after the 02:30 compile)
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

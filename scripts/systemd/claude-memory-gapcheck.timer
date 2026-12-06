@@ -1,0 +1,11 @@
+[Unit]
+Description=claude-memory: morning checks at 09:00
+
+[Timer]
+# Morning, after any overnight flush/sweep/compile has had time to land.
+OnCalendar=*-*-* 09:00
+Persistent=true
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

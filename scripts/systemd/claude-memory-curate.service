@@ -1,0 +1,9 @@
+[Unit]
+Description=claude-memory: weekly curation (duplicate merges, orphans, broken links, stale review)
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/claude-memory/env
+ExecStart=@PYTHON@ @VAULT@/scripts/curate.py
+Nice=10
+IOSchedulingClass=idle

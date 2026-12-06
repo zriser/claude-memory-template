@@ -1,0 +1,18 @@
+[Unit]
+Description=claude-memory: morning checks (capture gap, lifecycle moves, vault drift)
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/claude-memory/env
+# Yesterday had sessions but no daily log records them → ALERT-capture-gap.md.
+ExecStart=@PYTHON@ @VAULT@/scripts/check-capture-gap.py
+# Pending archive/resurrect moves (the agent flips `status:` in frontmatter;
+# this relocates the file) BEFORE the drift check evaluates the index.
+ExecStart=@PYTHON@ @VAULT@/scripts/archive-mover.py
+# Index drift, expired review-by, uncompiled backlog, MEMORY.md byte budget
+# → writes or clears ALERT-vault-drift.md.
+ExecStart=@PYTHON@ @VAULT@/scripts/check-vault-drift.py
+# Exit 1 means "issue found, alert written": a successful check, not a unit failure.
+SuccessExitStatus=0 1
+Nice=10
+IOSchedulingClass=idle

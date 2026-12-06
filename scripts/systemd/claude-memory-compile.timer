@@ -1,0 +1,11 @@
+[Unit]
+Description=claude-memory: nightly compile at 02:30
+
+[Timer]
+OnCalendar=*-*-* 02:30
+# If the machine was asleep at 02:30, run on next wake.
+Persistent=true
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

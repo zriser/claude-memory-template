@@ -1,0 +1,12 @@
+[Unit]
+Description=claude-memory: capture idle Claude Code sessions the SessionEnd hook missed
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/claude-memory/env
+# Runs outside any interactive session, so flush.py's Tier 1 subscription auth
+# is used. flush.py pops ANTHROPIC_API_KEY itself; nothing to unset here.
+ExecStart=@PYTHON@ @VAULT@/scripts/sweep-agent-jobs.py
+# Extraction is not latency-sensitive.
+Nice=10
+IOSchedulingClass=idle
