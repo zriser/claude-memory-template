@@ -72,9 +72,29 @@ def _status(path: Path) -> str:
     return m.group(1).lower() if m else ""
 
 
+def _target_re(rel: str) -> re.Pattern:
+    """Match `rel` (with or without .md) only as a whole link target.
+
+    A bare substring test would treat work/active/app as a prefix of
+    work/active/app-v2 and rewrite or delete the wrong project's links. The
+    target must start at a boundary and end at .md, ], ), |, #, a quote, a
+    backtick, whitespace or the end of the line.
+    """
+    no_ext = rel.removesuffix(".md")
+    return re.compile(
+        r"(?<![\w.-])" + re.escape(no_ext) + r"(?=\.md(?![\w-])|[\])|#`'\"\s]|$)",
+        re.MULTILINE,
+    )
+
+
+def _mentions(text: str, rel: str) -> bool:
+    return _target_re(rel).search(text) is not None
+
+
 def _rewrite_links(old_rel: str, new_rel: str) -> int:
     """Replace path-style references vault-wide (covers [[...]] and (...) links)."""
-    old_no_ext, new_no_ext = old_rel.removesuffix(".md"), new_rel.removesuffix(".md")
+    pattern = _target_re(old_rel)
+    new_no_ext = new_rel.removesuffix(".md")
     touched = 0
     for f in VAULT.rglob("*.md"):
         if SKIP_PARTS & set(f.relative_to(VAULT).parts):
@@ -83,7 +103,7 @@ def _rewrite_links(old_rel: str, new_rel: str) -> int:
             text = f.read_text(encoding="utf-8")
         except OSError:
             continue
-        new_text = text.replace(old_rel, new_rel).replace(old_no_ext, new_no_ext)
+        new_text = pattern.sub(lambda _m: new_no_ext, text)
         if new_text != text:
             f.write_text(new_text, encoding="utf-8")
             touched += 1
@@ -92,14 +112,16 @@ def _rewrite_links(old_rel: str, new_rel: str) -> int:
 
 def _memory_remove(rel: str) -> None:
     text = MEMORY.read_text(encoding="utf-8")
-    kept = [l for l in text.splitlines(keepends=True) if rel.removesuffix(".md") not in l]
-    if len(kept) != text.count("\n") + 1:
+    pattern = _target_re(rel)
+    lines = text.splitlines(keepends=True)
+    kept = [l for l in lines if not pattern.search(l)]
+    if len(kept) != len(lines):
         MEMORY.write_text("".join(kept), encoding="utf-8")
 
 
 def _memory_add_stub(name: str, rel: str, reason: str = "resurrected from archive") -> None:
     text = MEMORY.read_text(encoding="utf-8")
-    if rel.removesuffix(".md") in text:
+    if _mentions(text, rel):
         return
     stub = (
         f"- [{name}]({rel}) — {reason} "
@@ -177,7 +199,7 @@ def index_pass() -> int:
         return 0
     for f in sorted(ACTIVE.glob("*.md")):
         rel = f"work/active/{f.name}"
-        if rel.removesuffix(".md") in MEMORY.read_text(encoding="utf-8"):
+        if _mentions(MEMORY.read_text(encoding="utf-8"), rel):
             continue
         _memory_add_stub(f.stem, rel, reason="auto-indexed (was missing from MEMORY.md)")
         logging.info(f"indexed {f.name} — active note was missing from MEMORY.md")
