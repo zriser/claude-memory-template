@@ -1,7 +1,11 @@
-# Primary — uses Claude Code's built-in credentials (~/.claude/.credentials.json)
-# No separate API key needed when running inside Claude Code sessions
-claude-agent-sdk>=0.0.1
+# Tier 1 — the Claude Agent SDK, using your Claude Code login (subscription auth).
+# flush, compile, curate and lint use it first. Without it they fall back to
+# Tier 3 (`claude -p`), which needs only the claude CLI.
+claude-agent-sdk
 
-# Fallback — only needed if claude-agent-sdk is unavailable or auth fails
-# Requires ANTHROPIC_API_KEY env var
+# Tier 2 — the paid Anthropic API. Used ONLY when you pass --use-api, with
+# ANTHROPIC_API_KEY set. Safe to leave installed; nothing calls it otherwise.
 anthropic>=0.40.0
+
+# Everything else (session-start, recall, pickup, the checkers, the guards,
+# the tests) is standard library only. Ollama is optional and needs no package.

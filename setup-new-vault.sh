@@ -1,6 +1,29 @@
 #!/usr/bin/env bash
-# setup-new-vault.sh — First-time interactive setup for a new claude-memory vault.
-# Safe to re-run (idempotent). Works on WSL2/Ubuntu, Linux, macOS.
+# setup-new-vault.sh — set up a claude-memory vault. Idempotent: safe to re-run.
+#
+# Run it from a clone of this template. With no options it asks a few questions;
+# with --yes it uses defaults and asks nothing.
+#
+#   bash setup-new-vault.sh                      interactive
+#   bash setup-new-vault.sh --yes                vault = this clone, no questions
+#   bash setup-new-vault.sh --vault ~/notes/mem  set up a vault somewhere else
+#                                                (copies scripts/, .claude/, templates/, …)
+# Options:
+#   --vault PATH        where the vault lives (default: this clone's folder)
+#   --owner NAME        your name, written into CLAUDE.md (default: leave YOUR_NAME)
+#   --yes               non-interactive; skip every optional step not asked for
+#   --no-venv           don't create .venv or pip install (scripts fall back to python3)
+#   --update            refresh scripts/, .claude/agents, .claude/commands and
+#                       templates/ from this clone (never touches your notes,
+#                       CLAUDE.md, MEMORY.md or .pii-denylist)
+#   --link-claude-md    symlink ~/.claude/CLAUDE.md → <vault>/CLAUDE.md (if absent)
+#   --link-commands     symlink each vault command and agent into ~/.claude/{commands,agents}/
+#                       (never replaces an existing file)
+#   --merge-settings    add the vault's hooks to ~/.claude/settings.json (backup first;
+#                       events that already run a vault script are left alone)
+#   --install-timers    run scripts/install-timers.sh at the end
+#
+# Nothing here pushes anywhere or creates remote repos.
 set -euo pipefail
 
 SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,170 +33,290 @@ skip() { echo "  · $* (already done)"; }
 warn() { echo "  ⚠  $*"; }
 die()  { echo "  ✗ $*" >&2; exit 1; }
 step() { echo ""; echo "── $*"; }
-guard() { [[ -f "$1" ]] && { skip "$2"; return 1; } || return 0; }
+note() { echo "  · $*"; }
 
-# ── Interactive prompts ────────────────────────────────────────────────────────
-echo "╔═══════════════════════════════════════════╗"
-echo "║  claude-memory  ·  new vault setup        ║"
-echo "╚═══════════════════════════════════════════╝"
-echo ""
-read -rp "Your name (for CLAUDE.md) [User]: "                   _NAME
-read -rp "GitHub username (optional, for repo setup): "         _GH
-echo "  1) subscription  Claude Code credentials (no API key)"
-echo "  2) api-key       ANTHROPIC_API_KEY env var"
-read -rp "Model tier [1]: "                                     _TIER
-read -rp "Vault location [~/claude-memory]: "                   _LOC
+VAULT=""
+OWNER=""
+YES=0
+NO_VENV=0
+UPDATE=0
+LINK_CLAUDE_MD=0
+LINK_COMMANDS=0
+MERGE_SETTINGS=0
+INSTALL_TIMERS=0
 
-VAULT_OWNER="${_NAME:-User}"
-GH_USER="${_GH:-}"
-[[ "${_TIER:-1}" =~ ^2|api ]] && TIER="api-key" || TIER="subscription"
-VAULT="${_LOC:-$HOME/claude-memory}"; VAULT="${VAULT/#\~/$HOME}"
-VENV="$VAULT/.venv"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --vault) VAULT="${2:?--vault needs a path}"; shift 2 ;;
+    --owner) OWNER="${2:?--owner needs a name}"; shift 2 ;;
+    --yes|-y) YES=1; shift ;;
+    --no-venv) NO_VENV=1; shift ;;
+    --update) UPDATE=1; shift ;;
+    --link-claude-md) LINK_CLAUDE_MD=1; shift ;;
+    --link-commands) LINK_COMMANDS=1; shift ;;
+    --merge-settings) MERGE_SETTINGS=1; shift ;;
+    --install-timers) INSTALL_TIMERS=1; shift ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    *) die "Unknown option: $1 (see --help)" ;;
+  esac
+done
 
-echo ""; echo "  Vault : $VAULT  |  Owner : $VAULT_OWNER  |  Tier : $TIER"
-read -rp "Continue? [Y/n]: " _C
-[[ "${_C:-Y}" =~ ^[Nn] ]] && echo "Aborted." && exit 0
+ask() {  # ask VAR "question" default
+  local __var="$1" __q="$2" __def="$3" __ans=""
+  if [ "$YES" = 1 ]; then printf -v "$__var" '%s' "$__def"; return; fi
+  read -rp "$__q [$__def]: " __ans || true
+  printf -v "$__var" '%s' "${__ans:-$__def}"
+}
+yesno() {  # yesno "question" → 0 for yes; --yes answers no (opt-in steps need their flag)
+  local __ans=""
+  [ "$YES" = 1 ] && return 1
+  read -rp "$1 [y/N]: " __ans || true
+  [[ "$__ans" =~ ^[Yy] ]]
+}
 
-# ── Platform ──────────────────────────────────────────────────────────────────
+echo "claude-memory · vault setup"
+
+if [ -z "$VAULT" ]; then ask VAULT "Vault location" "$SOURCE"; fi
+VAULT="${VAULT/#\~/$HOME}"
+mkdir -p "$VAULT"
+VAULT="$(cd "$VAULT" && pwd)"
+case "$VAULT" in *" "*) die "The vault path must not contain spaces (hooks and systemd units can't quote it)";; esac
+if [ -z "$OWNER" ] && [ "$YES" = 0 ]; then ask OWNER "Your name (for CLAUDE.md; blank to fill in later)" ""; fi
+
+# ── Platform + Python ──────────────────────────────────────────────────────────
 step "Platform"
 PLATFORM="linux"
 [[ "$(uname -s)" == "Darwin" ]] && PLATFORM="macos"
-grep -qi "microsoft" /proc/version 2>/dev/null && PLATFORM="wsl2"
+grep -qi microsoft /proc/version 2>/dev/null && PLATFORM="wsl2"
 ok "$PLATFORM"
 
-# ── Python 3.10+ ─────────────────────────────────────────────────────────────
 step "Python"
 PYTHON=""
-for _c in python3.12 python3.11 python3.10 python3; do
-  if command -v "$_c" &>/dev/null; then
-    _v=$("$_c" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
-    [[ "${_v%%.*}" -ge 3 && "${_v##*.}" -ge 10 ]] && { PYTHON="$_c"; break; }
+for _c in python3.13 python3.12 python3.11 python3.10 python3; do
+  if command -v "$_c" >/dev/null 2>&1 \
+     && "$_c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+    PYTHON="$(command -v "$_c")"; break
   fi
 done
-[[ -z "$PYTHON" ]] && die "Python 3.10+ required (sudo apt install python3.11 / brew install python)"
-ok "$PYTHON ($_v)"
+[ -n "$PYTHON" ] || die "Python 3.10+ required"
+ok "$PYTHON"
 
-# ── Directory structure ────────────────────────────────────────────────────────
-step "Directories"
-mkdir -p "$VAULT"
-for _d in raw wiki daily sessions scripts hooks patterns mistakes \
-           brain/{architecture,decisions,concepts,people,mcp-servers,skills} \
-           work/{active,archive}; do
-  mkdir -p "$VAULT/$_d"
+# ── Folder taxonomy ────────────────────────────────────────────────────────────
+step "Folders"
+DIRS=(
+  brain/people brain/vendors brain/decisions brain/architecture brain/ops
+  brain/concepts brain/reference brain/mcp-servers brain/skills
+  patterns mistakes wiki daily raw
+  work/active work/archive work/working work/pickup
+  sessions templates dashboard dropzone dropzone/private
+  scripts hooks .claude/agents .claude/commands
+)
+for _d in "${DIRS[@]}"; do mkdir -p "$VAULT/$_d"; done
+# Keep empty content folders in git.
+for _d in brain/people brain/vendors brain/decisions brain/architecture brain/ops \
+          brain/concepts patterns mistakes daily raw work/active work/archive \
+          work/working work/pickup dropzone; do
+  [ -n "$(ls -A "$VAULT/$_d" 2>/dev/null)" ] || : > "$VAULT/$_d/.gitkeep"
 done
-ok "All directories ready"
+ok "taxonomy ready under $VAULT"
 
-# ── Copy scripts from source ──────────────────────────────────────────────────
-step "Scripts"
-if [[ "$VAULT" != "$SOURCE" ]]; then
-  for _f in flush.py compile.py query.py lint.py session-start.py utils.py; do
-    if [[ ! -f "$VAULT/scripts/$_f" ]]; then
-      [[ -f "$SOURCE/scripts/$_f" ]] \
-        && cp "$SOURCE/scripts/$_f" "$VAULT/scripts/$_f" && ok "$_f" \
-        || warn "scripts/$_f missing from source — copy manually"
-    else skip "scripts/$_f"; fi
+# ── Copy the system into a separate vault ─────────────────────────────────────
+copy_tree() {  # copy_tree <rel dir> <overwrite 0|1>
+  local rel="$1" over="$2" f dest
+  [ -d "$SOURCE/$rel" ] || return 0
+  while IFS= read -r -d '' f; do
+    dest="$VAULT/${f#"$SOURCE"/}"
+    mkdir -p "$(dirname "$dest")"
+    if [ ! -e "$dest" ] || [ "$over" = 1 ]; then cp -p "$f" "$dest"; fi
+  done < <(find "$SOURCE/$rel" -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -print0)
+}
+copy_file() {  # copy_file <rel> <overwrite 0|1>
+  [ -f "$SOURCE/$1" ] || return 0
+  if [ ! -e "$VAULT/$1" ] || [ "$2" = 1 ]; then cp -p "$SOURCE/$1" "$VAULT/$1"; fi
+}
+
+step "System files"
+if [ "$VAULT" != "$SOURCE" ]; then
+  copy_tree scripts "$UPDATE"
+  copy_tree .claude/agents "$UPDATE"
+  copy_tree .claude/commands "$UPDATE"
+  copy_file .claude/CLAUDE.md "$UPDATE"
+  copy_tree templates "$UPDATE"
+  copy_file hooks/settings-snippet.json "$UPDATE"
+  copy_file requirements.txt "$UPDATE"
+  copy_file .pii-denylist.example "$UPDATE"
+  copy_file config.example.env "$UPDATE"
+  copy_file bootstrap-memory.sh "$UPDATE"
+  copy_file setup-new-vault.sh "$UPDATE"
+  copy_file README.md 0
+  copy_file .gitignore 0
+  ok "copied from $SOURCE$([ "$UPDATE" = 1 ] && echo ' (refreshed)')"
+else
+  ok "vault is this clone — nothing to copy"
+fi
+chmod +x "$VAULT"/scripts/*.py "$VAULT"/scripts/*.sh "$VAULT"/scripts/windows-hooks/*.sh 2>/dev/null || true
+
+# Commands and the hooks snippet name ~/claude-memory; point them at this vault.
+if [ "$VAULT" != "$HOME/claude-memory" ]; then
+  for _f in "$VAULT"/.claude/commands/*.md; do
+    [ -f "$_f" ] || continue
+    if grep -q '~/claude-memory' "$_f"; then
+      _tmp="$(mktemp)"
+      sed "s|~/claude-memory|$VAULT|g" "$_f" > "$_tmp" && cat "$_tmp" > "$_f" && rm -f "$_tmp"
+      ok "commands: $(basename "$_f") → $VAULT"
+    fi
   done
-  [[ -f "$SOURCE/requirements.txt" && ! -f "$VAULT/requirements.txt" ]] \
-    && cp "$SOURCE/requirements.txt" "$VAULT/requirements.txt" && ok "requirements.txt"
-else
-  ok "Vault is source repo — no copy needed"
-fi
-find "$VAULT/scripts" -name "*.py" -exec chmod +x {} \; 2>/dev/null || true
-
-# ── Python venv ───────────────────────────────────────────────────────────────
-step "Python venv"
-[[ ! -d "$VENV" ]] && "$PYTHON" -m venv "$VENV" && ok "Created $VENV" || skip "venv"
-"$VENV/bin/pip" install --quiet --upgrade pip
-if [[ -f "$VAULT/requirements.txt" ]]; then
-  "$VENV/bin/pip" install --quiet -r "$VAULT/requirements.txt" && ok "Dependencies installed"
-else
-  "$VENV/bin/pip" install --quiet anthropic && ok "anthropic SDK installed (no requirements.txt)"
 fi
 
-# ── CLAUDE.md ─────────────────────────────────────────────────────────────────
-# Copy from source (which is the canonical generic rules file), personalize with name.
-# Falls back to a minimal embedded template if source CLAUDE.md isn't available.
+# ── CLAUDE.md ──────────────────────────────────────────────────────────────────
 step "CLAUDE.md"
-if [[ ! -f "$VAULT/CLAUDE.md" ]]; then
-  if [[ -f "$SOURCE/CLAUDE.md" && "$VAULT" != "$SOURCE" ]]; then
-    sed "s/^# Claude Memory Vault/# $VAULT_OWNER's Claude Memory Vault/" \
-      "$SOURCE/CLAUDE.md" > "$VAULT/CLAUDE.md"
-    ok "Created from source (personalized for $VAULT_OWNER)"
-  else
-    cat > "$VAULT/CLAUDE.md" << TMPL
-# $VAULT_OWNER's Claude Memory Vault — Interaction Rules
-
-## What This Is
-Persistent knowledge base for Claude Code sessions. Stores decisions, patterns,
-mistakes, and concepts across sessions.
-
-## Rules
-- **MEMORY.md is an index only** — one-line pointers, never content, ≤50 lines
-- Before creating a note: grep for existing ones, update rather than duplicate
-- Every note needs frontmatter: title, tags, created, updated, category
-- Use [[wiki-link]] syntax for cross-references
-- MCP server configured → create/update brain/mcp-servers/
-- Skill/command created → update brain/skills/index.md
-- flush.py tags: [mcp-setup] for MCP sessions, [skill-created] for skill sessions
-- At session end: update MEMORY.md if new notes were created
-
-## Categories: decision | pattern | mistake | concept | person | project-update
-
-## File Organization
-\`\`\`
-brain/  wiki/  daily/  work/{active,archive}/  patterns/  mistakes/  raw/  sessions/
-\`\`\`
-TMPL
-    ok "Created (minimal template)"
-  fi
+if [ ! -f "$VAULT/CLAUDE.md" ]; then
+  cp "$SOURCE/CLAUDE.md" "$VAULT/CLAUDE.md"
+  ok "created from the template"
+fi
+if [ -n "$OWNER" ] && grep -q 'YOUR_NAME' "$VAULT/CLAUDE.md"; then
+  _tmp="$(mktemp)"
+  _esc="$(printf '%s' "$OWNER" | sed -e 's/[\\&|]/\\&/g')"
+  sed "s|YOUR_NAME|$_esc|g" "$VAULT/CLAUDE.md" > "$_tmp" && cat "$_tmp" > "$VAULT/CLAUDE.md" && rm -f "$_tmp"
+  ok "owner set to $OWNER"
 else
-  skip "CLAUDE.md"
+  note "CLAUDE.md (edit the YOUR_… sections by hand)"
 fi
 
-# ── MEMORY.md ─────────────────────────────────────────────────────────────────
-step "MEMORY.md"
-if [[ ! -f "$VAULT/MEMORY.md" || ! -s "$VAULT/MEMORY.md" ]]; then
-  cat > "$VAULT/MEMORY.md" << 'TMPL'
+# ── Seed notes ─────────────────────────────────────────────────────────────────
+step "Seed notes"
+TODAY="$(date +%Y-%m-%d)"
+seed() {  # seed <rel path>  (content on stdin; never overwrites)
+  if [ -s "$VAULT/$1" ]; then cat >/dev/null; skip "$1"; return; fi
+  mkdir -p "$(dirname "$VAULT/$1")"
+  cat > "$VAULT/$1"
+  ok "$1"
+}
+
+seed MEMORY.md <<EOF
 # Memory Index
 
-> Index only — no content here. Keep under 50 lines. Updated by Claude at session end.
+> Index only: one link and a short hook per line. **Budget: under 40 KB, no line over 400 chars** — the head is injected into every session and \`check-vault-drift.py\` enforces the limits. Full catalog: [[wiki/index]]; search with \`/recall\`.
+
+## Quick Reference
+- [structure-map](brain/reference/structure-map.md) — always-injected "where things live" map; compile.py grows its Learned section.
 
 ## Active Projects
+
+## Key People
+
 ## Recent Decisions
+
+## Ops & Processes
+
 ## Key Patterns
+
 ## Key Mistakes
+
 ## Concepts
 
 ## Infrastructure & Tooling
-- [MCP Servers Catalog](brain/mcp-servers/index.md) — all configured MCP servers
-- [Skills Catalog](brain/skills/index.md) — custom slash commands and skills
-
-## People
+- [mcp-servers](brain/mcp-servers/index.md) — configured MCP servers
+- [skills](brain/skills/index.md) — custom slash commands, skills, subagents
 
 ---
-*Last updated: (not yet updated — run a session to populate)*
-TMPL
-  ok "Initialized"
-else skip "MEMORY.md"; fi
 
-# ── Starter catalog notes + wiki index ───────────────────────────────────────
-step "Starter notes"
-TODAY=$(date +%Y-%m-%d)
-if guard "$VAULT/wiki/index.md" "wiki/index.md"; then
-  printf -- "---\ntitle: \"Wiki Index\"\nupdated: %s\n---\n\n## Architecture\n## Concepts\n## Decisions\n## Patterns\n## Mistakes\n" "$TODAY" > "$VAULT/wiki/index.md"
-  ok "wiki/index.md"
-fi
-if guard "$VAULT/brain/mcp-servers/index.md" "brain/mcp-servers/index.md"; then
-  cat > "$VAULT/brain/mcp-servers/index.md" << TMPL
+_Last updated: $TODAY — vault created. Compile history: [[sessions/compile-log]]_
+EOF
+
+seed brain/reference/structure-map.md <<EOF
 ---
-title: "MCP Servers Catalog"
-tags: [mcp, tools, catalog]
-category: concept
+title: "Structure Map — where things live"
+tags: [reference, structure]
 created: $TODAY
 updated: $TODAY
 ---
 
-See [[Skills Catalog]] for skills that depend on these.
+# Structure Map — where things live
+
+> Always injected at session start so no session re-derives structure. Durable
+> "what exists, where" only — no status (that's work/active/). compile.py
+> appends discovered structural facts to \`## Learned (auto)\`.
+
+## Vault (\`$VAULT\`)
+- Knowledge: \`brain/\` (people, vendors, decisions, architecture, ops, concepts, reference, mcp-servers, skills) · \`patterns/\` · \`mistakes/\` · \`wiki/\` (compiled)
+- Projects: \`work/active/\` ↔ \`work/archive/{year}/\` (archive-mover) · \`work/working/\` (per-project scratchpads, auto) · \`work/pickup/\` (/pickup save)
+- Pipeline: \`daily/\` (flush extracts) · \`sessions/\` (summaries, logs, backups) · \`scripts/\` (+ \`systemd/\` units) · \`templates/\` · \`dashboard/\` · \`dropzone/\` (transit)
+
+## Repos and services
+- (add where your projects and services live, one line each)
+
+## Learned (auto)
+EOF
+
+seed sessions/compile-log.md <<EOF
+---
+title: "Compile log"
+tags: [pipeline, compile]
+created: $TODAY
+updated: $TODAY
+---
+
+# Compile log
+
+One dated entry per compile run (written by compile.py).
+EOF
+
+seed dashboard/Home.md <<EOF
+---
+title: "Home"
+tags: [dashboard]
+created: $TODAY
+updated: $TODAY
+---
+
+# Home
+
+Obsidian view (needs the Dataview plugin). Never injected into Claude sessions.
+
+## Active projects
+\`\`\`dataview
+TABLE updated, status FROM "work/active" SORT updated DESC
+\`\`\`
+
+## Review-by due
+\`\`\`dataview
+TABLE review-by FROM "brain" OR "patterns" OR "mistakes" OR "work"
+WHERE review-by AND date(review-by) <= date(today) SORT review-by ASC
+\`\`\`
+EOF
+
+seed wiki/index.md <<EOF
+---
+title: "Wiki Index"
+tags: [index]
+created: $TODAY
+updated: $TODAY
+---
+
+# Wiki Index
+
+> Exhaustive catalog of compiled notes, maintained by compile.py.
+
+## Concepts
+## Decisions
+## Patterns
+## Mistakes
+EOF
+
+seed brain/mcp-servers/index.md <<EOF
+---
+title: "MCP Servers Catalog"
+tags: [mcp, catalog]
+created: $TODAY
+updated: $TODAY
+---
+
+# MCP Servers Catalog
+
+Every MCP server you configure gets a one-line entry here, plus a
+\`brain/mcp-servers/<server>.md\` note when its config or gotchas are non-trivial.
+See [[brain/skills/index]] for skills that depend on these.
 
 ## Configured Servers
 <!-- name | what it does | scope | auth | environments | link to detail note -->
@@ -183,170 +326,189 @@ See [[Skills Catalog]] for skills that depend on these.
 claude mcp add --scope user <name> <command> [args...]  # user scope
 claude mcp list                                          # verify
 \`\`\`
-TMPL
-  ok "brain/mcp-servers/index.md"
-fi
-if guard "$VAULT/brain/skills/index.md" "brain/skills/index.md"; then
-  cat > "$VAULT/brain/skills/index.md" << TMPL
+EOF
+
+seed brain/skills/index.md <<EOF
 ---
 title: "Skills Catalog"
-tags: [skills, slash-commands, catalog]
-category: concept
+tags: [skills, catalog]
 created: $TODAY
 updated: $TODAY
 ---
 
-See [[MCP Servers Catalog]] for MCP dependencies.
+# Skills Catalog
+
+Custom slash commands, skills and subagents. Link to the file; don't copy it.
+See [[brain/mcp-servers/index]] for MCP dependencies.
 
 | Type | Location | Invoked |
 |------|----------|---------|
-| Slash command | \`.claude/commands/<name>.md\` | \`/<name>\` |
-| Global skill  | \`~/.claude/commands/<name>.md\` | \`/<name>\` everywhere |
+| Vault command | \`.claude/commands/<name>.md\` | \`/<name>\` in vault sessions |
+| Global command | \`~/.claude/commands/<name>.md\` | \`/<name>\` everywhere |
+| Subagent | \`.claude/agents/<name>.md\` | by name, or via the Agent tool |
+
+## Shipped with the vault
+- \`/recall\`, \`/pickup\`, \`/capture-latest\` — see \`.claude/commands/README.md\`
+- Agents: memory-vault-linter, memory-auditor, security-reviewer, architect, code-reviewer, deploy-verifier, repo-auditor
 
 ## Custom Skills
 <!-- name | what it does | scope | file path | MCP deps -->
-TMPL
-  ok "brain/skills/index.md"
+EOF
+
+# ── Privacy: denylist + config ─────────────────────────────────────────────────
+step "Privacy guard"
+if [ -f "$VAULT/.pii-denylist" ]; then
+  skip ".pii-denylist"
+elif [ -f "$VAULT/.pii-denylist.example" ]; then
+  cp "$VAULT/.pii-denylist.example" "$VAULT/.pii-denylist"
+  chmod 600 "$VAULT/.pii-denylist"
+  ok ".pii-denylist created from the example (add your own values to it)"
+else
+  warn ".pii-denylist.example missing — the guards have nothing to check"
 fi
 
-# ── .gitignore ────────────────────────────────────────────────────────────────
-step ".gitignore"
-if guard "$VAULT/.gitignore" ".gitignore"; then
-  cat > "$VAULT/.gitignore" << 'TMPL'
-sessions/*.jsonl
-sessions/backup-*
-.venv/
-__pycache__/
-*.pyc
-.env
-.env.*
-.DS_Store
-Thumbs.db
-.vscode/
-*.swp
-TMPL
-  ok "Created"
+step "Config"
+CONF="${CLAUDE_MEMORY_CONFIG:-$HOME/.config/claude-memory/env}"
+if [ -f "$CONF" ]; then
+  skip "$CONF"
+else
+  mkdir -p "$(dirname "$CONF")"
+  cp "$VAULT/config.example.env" "$CONF" 2>/dev/null || cp "$SOURCE/config.example.env" "$CONF"
+  ok "$CONF (every setting commented out; edit as needed)"
 fi
 
-# ── hooks/settings-snippet.json ───────────────────────────────────────────────
-step "hooks/settings-snippet.json"
-PYBIN="$VENV/bin/python"
-cat > "$VAULT/hooks/settings-snippet.json" << TMPL
-{
-  "_comment": "Merge the 'hooks' object into ~/.claude/settings.json. Stop hook intentionally omitted — Stop fires on every assistant response, not just session end, causing O(N) flush.py processes per session in tmux. Use SessionEnd only, after a manual test run.",
-  "hooks": {
-    "SessionStart": [{"matcher": "", "hooks": [
-      {"type": "command", "command": "$PYBIN $VAULT/scripts/session-start.py", "timeout": 8000}
-    ]}],
-    "PreCompact": [{"matcher": "", "hooks": [
-      {"type": "command", "command": "bash -c 'if [ -n \"\$CLAUDE_TRANSCRIPT_PATH\" ]; then cp \"\$CLAUDE_TRANSCRIPT_PATH\" $VAULT/sessions/backup-\$(date +%Y%m%d-%H%M%S).jsonl 2>/dev/null || true; fi'", "timeout": 5000}
-    ]}]
-  }
-}
-TMPL
-ok "Written with resolved paths"
-
-# ── Git init ──────────────────────────────────────────────────────────────────
-step "Git"
-if [[ ! -d "$VAULT/.git" ]]; then
-  git -C "$VAULT" init -b main -q && ok "Initialized (branch: main)"
-else skip "already a git repo"; fi
-
-# ── Auth check ────────────────────────────────────────────────────────────────
-step "Auth"
-HAVE_AUTH=false
-if command -v claude &>/dev/null && claude --version &>/dev/null 2>&1; then
-  ok "Tier 1: Claude Code SDK (subscription)"; HAVE_AUTH=true
-else warn "Tier 1 unavailable — install claude at https://claude.ai/code"; fi
-if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
-  ok "Tier 2: ANTHROPIC_API_KEY ✓"; HAVE_AUTH=true
-else warn "Tier 2 unavailable — export ANTHROPIC_API_KEY=sk-ant-..."; fi
-command -v claude &>/dev/null && { ok "Tier 3: claude -p subprocess ✓"; HAVE_AUTH=true; } || true
-[[ "$HAVE_AUTH" == "false" ]] && { echo ""; echo "  No auth available — set up Tier 1 or 2 above before using the vault"; }
-
-# ── GitHub repo setup ─────────────────────────────────────────────────────────
-if [[ -n "$GH_USER" ]]; then
-  step "GitHub"
-  REPO_NAME="$(basename "$VAULT")"
-  if git -C "$VAULT" remote get-url origin &>/dev/null 2>&1; then
-    skip "remote origin already set"
+# ── Python venv ────────────────────────────────────────────────────────────────
+step "Python venv"
+VENV="$VAULT/.venv"
+if [ "$NO_VENV" = 1 ]; then
+  note "venv (--no-venv; scripts run with $PYTHON)"
+  PYBIN="$PYTHON"
+else
+  [ -d "$VENV" ] && skip "venv" || { "$PYTHON" -m venv "$VENV" && ok "created $VENV"; }
+  PYBIN="$VENV/bin/python"
+  if "$PYBIN" -m pip install --quiet --upgrade pip \
+     && "$PYBIN" -m pip install --quiet -r "$VAULT/requirements.txt"; then
+    ok "dependencies installed"
   else
-    read -rp "  Create private repo '$GH_USER/$REPO_NAME'? [y/N]: " _CR
-    if [[ "${_CR:-N}" =~ ^[Yy] ]]; then
-      if command -v gh &>/dev/null; then
-        gh repo create "$GH_USER/$REPO_NAME" --private --source "$VAULT" --remote origin \
-          && ok "Repo created + remote set" \
-          || warn "gh failed — add remote manually: git remote add origin git@github.com:$GH_USER/$REPO_NAME.git"
-      else
-        echo "  gh CLI not installed. Add remote manually:"
-        echo "    git -C $VAULT remote add origin git@github.com:$GH_USER/$REPO_NAME.git"
-      fi
-    fi
+    warn "pip install failed — Tier 1 (claude-agent-sdk) unavailable until it succeeds; Tier 3 (claude -p) still works"
   fi
 fi
 
-# ── Link Claude Code commands & agents to the vault ───────────────────────────
-# Keeps custom slash commands and subagents version-controlled in the vault.
-# ~/.claude/{commands,agents} become symlinks into $VAULT/.claude, so a machine
-# rebuild is just: clone the vault + re-run this script.
-step "Claude Code commands & agents"
-CLAUDE_DIR="$HOME/.claude"
-mkdir -p "$VAULT/.claude/commands" "$VAULT/.claude/agents"
-if [[ -e "$CLAUDE_DIR" || ! -e "$CLAUDE_DIR" ]]; then
-  mkdir -p "$CLAUDE_DIR"
-  for sub in commands agents; do
-    LINK="$CLAUDE_DIR/$sub"; TARGET="$VAULT/.claude/$sub"
-    if [[ -L "$LINK" ]]; then
-      if [[ "$(readlink -f "$LINK")" == "$(readlink -f "$TARGET")" ]]; then
-        skip "~/.claude/$sub already linked"
-      else
-        warn "~/.claude/$sub points elsewhere ($(readlink "$LINK")) — leaving as-is"
-      fi
-    elif [[ -d "$LINK" ]]; then
-      if [[ -z "$(ls -A "$LINK" 2>/dev/null)" ]]; then
-        rmdir "$LINK" && ln -s "$TARGET" "$LINK" && ok "linked ~/.claude/$sub → vault"
-      else
-        warn "~/.claude/$sub has files — move them into $TARGET, then: ln -sfn $TARGET $LINK"
-      fi
-    else
-      ln -s "$TARGET" "$LINK" && ok "linked ~/.claude/$sub → vault"
-    fi
+# ── Git + pre-commit guard ─────────────────────────────────────────────────────
+step "Git"
+if git -C "$VAULT" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+   && [ "$(git -C "$VAULT" rev-parse --show-toplevel)" = "$VAULT" ]; then
+  skip "git repo"
+else
+  git -C "$VAULT" init -q -b main 2>/dev/null || git -C "$VAULT" init -q
+  ok "initialized"
+fi
+HOOK="$(git -C "$VAULT" rev-parse --git-path hooks/pre-commit)"
+case "$HOOK" in /*) ;; *) HOOK="$VAULT/$HOOK" ;; esac
+MARK="# claude-memory: PII pre-commit guard"
+if [ -f "$HOOK" ] && grep -q "$MARK" "$HOOK"; then
+  skip "pre-commit guard"
+elif [ -f "$HOOK" ]; then
+  warn "a pre-commit hook already exists at $HOOK — add this line to it: \"\$(git rev-parse --show-toplevel)/scripts/precommit-pii-check.sh\""
+else
+  mkdir -p "$(dirname "$HOOK")"
+  printf '#!/bin/sh\n%s\nexec "$(git rev-parse --show-toplevel)/scripts/precommit-pii-check.sh"\n' "$MARK" > "$HOOK"
+  chmod +x "$HOOK"
+  ok "pre-commit guard installed"
+fi
+
+# ── Hooks: render the snippet with real paths ─────────────────────────────────
+step "Claude Code hooks"
+GEN="$VAULT/hooks/settings.generated.json"
+"$PYTHON" - "$VAULT/hooks/settings-snippet.json" "$GEN" "$VAULT" "$PYBIN" <<'PYEOF'
+import json, sys
+src, out, vault, py = sys.argv[1:5]
+data = json.load(open(src, encoding="utf-8"))
+def fix(cmd: str) -> str:
+    cmd = cmd.replace("~/claude-memory/.venv/bin/python", py)
+    cmd = cmd.replace("python3 ~/claude-memory/", py + " ~/claude-memory/")
+    return cmd.replace("~/claude-memory", vault)
+for groups in data["hooks"].values():
+    for g in groups:
+        for h in g["hooks"]:
+            h["command"] = fix(h["command"])
+data["_comment"] = "Generated by setup-new-vault.sh with this machine's paths. Merge 'hooks' into ~/.claude/settings.json."
+data.pop("_notes", None)
+with open(out, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PYEOF
+ok "hooks/settings.generated.json (your paths)"
+
+SETTINGS="$HOME/.claude/settings.json"
+if [ "$MERGE_SETTINGS" = 1 ] || { [ "$YES" = 0 ] && yesno "  Merge these hooks into $SETTINGS now (a backup is made)?"; }; then
+  mkdir -p "$HOME/.claude"
+  "$PYTHON" - "$SETTINGS" "$GEN" "$VAULT" <<'PYEOF'
+import json, os, shutil, sys, time
+settings, gen, vault = sys.argv[1:4]
+s = {}
+if os.path.exists(settings):
+    shutil.copy2(settings, f"{settings}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    s = json.load(open(settings, encoding="utf-8"))
+hooks = s.setdefault("hooks", {})
+added = []
+for event, groups in json.load(open(gen, encoding="utf-8"))["hooks"].items():
+    existing = json.dumps(hooks.get(event, []))
+    if vault + "/scripts/" in existing:
+        continue  # this vault is already wired for this event
+    hooks.setdefault(event, []).extend(groups)
+    added.append(event)
+with open(settings, "w", encoding="utf-8") as f:
+    json.dump(s, f, indent=2)
+    f.write("\n")
+print("  ✓ merged: " + (", ".join(added) if added else "nothing new (already wired)"))
+PYEOF
+else
+  note "settings merge (do it by hand from hooks/settings.generated.json, or rerun with --merge-settings)"
+fi
+
+# ── Optional links into ~/.claude ──────────────────────────────────────────────
+link_one() {  # link_one <target> <link>
+  if [ -L "$2" ] && [ "$(readlink "$2")" = "$1" ]; then skip "$2"
+  elif [ -e "$2" ] || [ -L "$2" ]; then warn "$2 exists — left alone"
+  else ln -s "$1" "$2" && ok "$2 → $1"; fi
+}
+if [ "$LINK_CLAUDE_MD" = 1 ] || { [ "$YES" = 0 ] && yesno "  Symlink ~/.claude/CLAUDE.md to the vault's CLAUDE.md?"; }; then
+  step "~/.claude/CLAUDE.md"
+  mkdir -p "$HOME/.claude"
+  link_one "$VAULT/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+fi
+if [ "$LINK_COMMANDS" = 1 ] || { [ "$YES" = 0 ] && yesno "  Make the vault's slash commands and agents global (~/.claude symlinks)?"; }; then
+  step "~/.claude commands and agents"
+  for _sub in commands agents; do
+    mkdir -p "$HOME/.claude/$_sub"
+    for _f in "$VAULT/.claude/$_sub"/*.md; do
+      [ -f "$_f" ] || continue
+      [ "$(basename "$_f")" = README.md ] && continue
+      link_one "$_f" "$HOME/.claude/$_sub/$(basename "$_f")"
+    done
   done
 fi
 
-# ── Merge hooks into settings.json ────────────────────────────────────────────
-SETTINGS="$HOME/.claude/settings.json"
-SNIPPET="$VAULT/hooks/settings-snippet.json"
-step "Claude Code settings.json"
-if [[ -f "$SETTINGS" ]]; then
-  HAS=$(python3 -c "import json; d=json.load(open('$SETTINGS')); print('yes' if 'hooks' in d else 'no')" 2>/dev/null || echo "unknown")
-  if [[ "$HAS" == "no" ]]; then
-    read -rp "  No hooks in settings.json — auto-merge? [y/N]: " _M
-    if [[ "${_M:-N}" =~ ^[Yy] ]]; then
-      python3 - << PYEOF
-import json
-s = json.load(open('$SETTINGS'))
-s['hooks'] = json.load(open('$SNIPPET'))['hooks']
-json.dump(s, open('$SETTINGS', 'w'), indent=2)
-print("  ✓ Hooks merged")
-PYEOF
-    else ok "Skipped — see $SNIPPET"; fi
-  else warn "Hooks already present — merge manually if needed: $SNIPPET"; fi
-else warn "~/.claude/settings.json not found — is Claude Code installed?"; fi
+# ── Timers ─────────────────────────────────────────────────────────────────────
+if [ "$INSTALL_TIMERS" = 1 ] || { [ "$YES" = 0 ] && yesno "  Install and enable the systemd timers now?"; }; then
+  step "Timers"
+  bash "$VAULT/scripts/install-timers.sh" --python "$PYBIN"
+fi
 
-# ── Summary ────────────────────────────────────────────────────────────────────
+# ── Auth check (read-only) ─────────────────────────────────────────────────────
+step "Auth"
+if command -v claude >/dev/null 2>&1; then
+  ok "claude CLI found — Tier 1 (Agent SDK) and Tier 3 (claude -p) use its subscription login"
+else
+  warn "claude CLI not on PATH — install Claude Code and log in; the pipeline needs it"
+fi
+[ -n "${ANTHROPIC_API_KEY:-}" ] && warn "ANTHROPIC_API_KEY is set — the pipeline ignores it unless you pass --use-api"
+
 echo ""
-echo "╔══════════════════════════════════════════════════════════════╗"
-echo "║  Setup complete                                              ║"
-echo "╚══════════════════════════════════════════════════════════════╝"
-echo ""
-echo "  Vault    : $VAULT"
-echo "  Platform : $PLATFORM  |  Python: $PYBIN"
-echo ""
-echo "  Add to ~/.bashrc or ~/.zshrc:"
-echo "    alias mem-save='cd $VAULT && git add -A && git commit -m \"session \$(date +%Y-%m-%d)\" && git push'"
-echo ""
-echo "  Start a Claude Code session → work normally → exit."
-echo "  Check $VAULT/daily/ for your first extraction."
-echo "  Check $VAULT/sessions/flush.log if nothing appears."
-echo ""
+echo "Done. Vault: $VAULT   Python: $PYBIN"
+echo "Next:"
+echo "  1. Edit $VAULT/CLAUDE.md (the YOUR_… sections)."
+echo "  2. Hooks: merge $GEN into ~/.claude/settings.json (or rerun with --merge-settings)."
+echo "  3. Timers: bash $VAULT/scripts/install-timers.sh"
+echo "  4. Open a Claude Code session, work, exit; check $VAULT/daily/ and sessions/flush.log."
