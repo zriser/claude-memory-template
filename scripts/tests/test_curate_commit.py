@@ -110,6 +110,32 @@ class CommitPaths(unittest.TestCase):
         self._origin()
         self.assertTrue(self._push_attempted({"CLAUDE_MEMORY_PUSH": "1"}))
 
+    def test_pushes_to_origin_not_to_the_branch_upstream(self):
+        self._origin()                                   # the private repo
+        base = Path(tempfile.mkdtemp(prefix="curate-remote-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        tmpl = base / "claude-memory-template.git"
+        tmpl.mkdir()
+        git(tmpl, "init", "-q", "--bare")
+        git(self.repo, "remote", "add", "upstream", str(tmpl))
+        branch = git(self.repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+        git(self.repo, "config", f"branch.{branch}.remote", "upstream")
+        git(self.repo, "config", f"branch.{branch}.merge", f"refs/heads/{branch}")
+        self.assertTrue(self._push_attempted({"CLAUDE_MEMORY_PUSH": "1"}))
+        self.assertEqual(git(tmpl, "for-each-ref").stdout.strip(), "")
+        origin = git(self.repo, "remote", "get-url", "origin").stdout.strip()
+        self.assertIn(branch, git(Path(origin), "for-each-ref").stdout)
+
+    def test_template_push_url_is_refused(self):
+        self._origin()
+        base = Path(tempfile.mkdtemp(prefix="curate-remote-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        tmpl = base / "claude-memory-template.git"
+        tmpl.mkdir()
+        git(tmpl, "init", "-q", "--bare")
+        git(self.repo, "remote", "set-url", "--push", "origin", str(tmpl))
+        self.assertFalse(self._push_attempted({"CLAUDE_MEMORY_PUSH": "1"}))
+
     def test_never_pushes_to_the_public_template(self):
         self._origin("claude-memory-template.git")
         self.assertFalse(self._push_attempted({"CLAUDE_MEMORY_PUSH": "1"}))

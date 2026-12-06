@@ -400,7 +400,6 @@ async def _extract_with_sdk(transcript: str) -> tuple[str, float]:
     # flush usually runs from the SessionEnd hook (interactive PATH, so `which`
     # finds it), but resolve explicitly so a timer/cron-launched flush doesn't
     # silently fall back to the bundled CLI that crashes on long sessions.
-    # See mistakes/compile-bundled-cli-stale-crash.md.
     cli_path = resolve_claude_cli()
 
     async for message in sdk_query(

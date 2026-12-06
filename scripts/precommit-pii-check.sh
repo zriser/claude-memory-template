@@ -48,10 +48,12 @@ DL_NAME="$(basename "$DENYLIST")"
 # content, even one whose text itself starts with `+` or `++ `. The leading '+'
 # is stripped so patterns match raw content. FILES holds the same lines' file
 # names, line for line, so a hit can be reported by file without content.
+# (Git appends a tab to a `+++ ` header whose path has a space; it is dropped,
+# or it would shift the content column and break `^`-anchored patterns.)
 DIFF=$(git diff --cached --unified=0 --no-color)
 PARSED=$(printf '%s\n' "$DIFF" | awk '
     /^diff --git /      { inhunk = 0; next }
-    !inhunk && /^\+\+\+ / { f = substr($0, 5); sub(/^b\//, "", f); next }
+    !inhunk && /^\+\+\+ / { f = substr($0, 5); sub(/\t$/, "", f); sub(/^b\//, "", f); next }
     /^@@/               { inhunk = 1; next }
     inhunk && /^\+/     { print f "\t" substr($0, 2) }
 ')

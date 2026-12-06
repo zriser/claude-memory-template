@@ -96,13 +96,14 @@ cd ~/claude-memory
 > decisions and session extracts. Never push it to this public template or
 > to a public fork. The pipeline commits locally and **never pushes unless you
 > set `CLAUDE_MEMORY_PUSH=1`** in `~/.config/claude-memory/env`, and even then
-> it refuses an `origin` that is the public template. If you cloned the
+> it refuses any `origin` push URL containing `claude-memory-template` (so give
+> your private repo a different name). If you cloned the
 > template directly, repoint it first:
 > `git remote set-url origin git@github.com:<you>/<your-private-repo>.git`.
 
 `~/claude-memory` is the default everywhere. Another location works too —
-setup rewrites the paths for you — as long as the path has no spaces, `&`,
-`|` or newlines.
+setup rewrites the paths for you — as long as the path has no spaces, tabs,
+`&`, `|`, backslashes or newlines.
 
 ### 2. Run setup
 
@@ -249,7 +250,7 @@ Settings come from the environment, else from `~/.config/claude-memory/env`
 | `CLAUDE_MEMORY_OLLAMA` | off | `auto` probes for Ollama; `off` forces it off even with `OLLAMA_HOST` set |
 | `CLAUDE_MEMORY_EMBED_MODEL` | `nomic-embed-text` | Embedding model |
 | `CLAUDE_MEMORY_LOCAL_MODEL`, `CLAUDE_MEMORY_LOCAL_NUM_CTX`, `CLAUDE_MEMORY_LOCAL_TIMEOUT` | `gpt-oss:20b`, `16384`, `600` | `flush.py --local` (Tier 0) |
-| `CLAUDE_MEMORY_PUSH` | `0` | `1` = the weekly curation also pushes to `origin` (your **private** repo); never pushes to the public template |
+| `CLAUDE_MEMORY_PUSH` | `0` | `1` = the weekly curation also runs `git push origin HEAD` (your **private** repo); refused if an origin push URL contains `claude-memory-template` |
 | `CLAUDE_MEMORY_PROJECTS_DIR` | off | Folder of repos for the weekly repo audit |
 | `CLAUDE_MEMORY_REPO_AUDIT_LLM` | `0` | `1` = also ask the repo-auditor agent for a verdict per repo |
 | `CLAUDE_MEMORY_WORKER` | — | Set by an orchestrator in a disposable worker's env: no context, never captured |

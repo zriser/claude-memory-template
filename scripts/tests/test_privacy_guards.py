@@ -140,6 +140,13 @@ class CommitGuardParsing(unittest.TestCase):
         self.assertIn("2 staged line(s) in p.md", r.stderr)
         self.assertNotIn(SECRET, r.stderr)
 
+    def test_anchored_pattern_in_a_file_name_with_spaces(self):
+        g = self.repo(f"## BLOCK\n^{SECRET}\n")
+        g.stage("My Note.md", f"{SECRET} at the start\n")
+        r = g.commit()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("1 staged line(s) in My Note.md", r.stderr)
+
     def test_crlf_denylist_still_blocks(self):
         g = self.repo(f"## BLOCK\r\n{SECRET}\r\n## WARN\r\n{WARN_VALUE}\r\n")
         g.stage("a.md", f"key {SECRET}\n")

@@ -366,7 +366,7 @@ class SetupOptions(unittest.TestCase):
         self.assertEqual(settings.read_text(), first)
 
     def test_bad_vault_paths_are_refused_before_anything_is_created(self):
-        for name in ("has space", "a&b", "a|b"):
+        for name in ("has space", "a&b", "a|b", "back\\slash"):
             target = self.tmp / name
             r = subprocess.run(["bash", str(REPO / "setup-new-vault.sh"), "--vault", str(target),
                                 "--yes", "--no-venv"], capture_output=True, text=True,
@@ -375,11 +375,23 @@ class SetupOptions(unittest.TestCase):
             self.assertIn("must not contain", r.stderr, name)
             self.assertFalse(target.exists(), name)
 
-    def test_vault_path_is_escaped_in_sed(self):
-        self.vault = self.tmp / "odd\\name"
-        self.setup()
-        self.assertIn(str(self.vault) + "/scripts/recall.py",
-                      (self.vault / ".claude/commands/recall.md").read_text())
+    def test_merge_settings_follows_a_symlinked_settings_file(self):
+        import json
+        real_dir = self.tmp / "dotfiles"
+        real_dir.mkdir()
+        real = real_dir / "claude-settings.json"
+        real.write_text(json.dumps({"model": "example-model"}))
+        link = self.home / ".claude" / "settings.json"
+        link.symlink_to(real)
+        inode = real.stat().st_ino
+        self.setup("--merge-settings")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), real.resolve())
+        s = json.loads(real.read_text())
+        self.assertEqual(s["model"], "example-model")
+        self.assertIn("SessionEnd", s["hooks"])
+        self.assertNotEqual(real.stat().st_ino, inode)  # replaced atomically, not rewritten in place
+        self.assertEqual([p.name for p in real_dir.glob(".settings.*.tmp")], [])
 
     def test_links_never_clobber_and_are_idempotent(self):
         claude_md = self.home / ".claude" / "CLAUDE.md"

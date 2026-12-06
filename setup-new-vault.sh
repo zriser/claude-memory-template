@@ -81,8 +81,8 @@ if [ -z "$VAULT" ]; then ask VAULT "Vault location" "$SOURCE"; fi
 VAULT="${VAULT/#\~/$HOME}"
 check_vault_path() {  # hooks, sed and systemd units can't carry these safely
   case "$1" in
-    *" "*|*"&"*|*"|"*|*$'\n'*|*$'\t'*)
-      die "The vault path must not contain spaces, tabs, '&', '|' or newlines: $1" ;;
+    *" "*|*"&"*|*"|"*|*\\*|*$'\n'*|*$'\t'*)
+      die "The vault path must not contain spaces, tabs, '&', '|', backslashes or newlines: $1" ;;
   esac
 }
 check_vault_path "$VAULT"   # before mkdir, so a bad path creates nothing
@@ -504,14 +504,17 @@ if s == before:
     sys.exit(0)
 if before is not None:
     shutil.copy2(settings, backup)
-d = os.path.dirname(settings) or "."
+# Write beside the REAL file: if settings.json is a symlink (dotfiles repos),
+# replacing the link itself would silently detach it from its target.
+target = os.path.realpath(settings)
+d = os.path.dirname(target) or "."
 fd, tmp = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=d)
 with os.fdopen(fd, "w", encoding="utf-8") as f:
     json.dump(s, f, indent=2)
     f.write("\n")
-if os.path.exists(settings):
-    shutil.copymode(settings, tmp)
-os.replace(tmp, settings)  # atomic: a crash never leaves a half-written file
+if os.path.exists(target):
+    shutil.copymode(target, tmp)
+os.replace(tmp, target)  # atomic: a crash never leaves a half-written file
 msg = []
 if added:
     msg.append("added " + ", ".join(added))

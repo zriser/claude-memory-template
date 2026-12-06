@@ -221,21 +221,26 @@ def commit_and_push(push: bool = True, label: str = "weekly curation") -> None:
         if os.environ.get("CLAUDE_MEMORY_PUSH") != "1":
             logging.info(f"{label}: committed (not pushed: set CLAUDE_MEMORY_PUSH=1 to push).")
             return
+        # Check every URL `git push origin` would write to (push URLs can
+        # differ from the fetch URL), then push to origin explicitly — a bare
+        # `git push` follows the branch's upstream, which may be another remote.
         remote = subprocess.run(
-            ["git", "remote", "get-url", "origin"], cwd=str(VAULT),
+            ["git", "remote", "get-url", "--push", "--all", "origin"], cwd=str(VAULT),
             capture_output=True, text=True, timeout=30,
         )
-        if remote.returncode != 0:
+        if remote.returncode != 0 or not remote.stdout.strip():
             logging.info(f"{label}: committed (no `origin` remote, nothing to push).")
             return
         if "claude-memory-template" in remote.stdout.lower():
             logging.error(
-                f"{label}: committed, NOT pushed: `origin` is the public template "
-                "repo. Point origin at your own PRIVATE repo to push your notes."
+                f"{label}: committed, NOT pushed: an `origin` push URL names "
+                "claude-memory-template (the public template's name). Point origin "
+                "at your own PRIVATE repo, under another name, to push your notes."
             )
             return
         p = subprocess.run(
-            ["git", "push"], cwd=str(VAULT), capture_output=True, text=True, timeout=300
+            ["git", "push", "origin", "HEAD"], cwd=str(VAULT), capture_output=True,
+            text=True, timeout=300,
         )
         if p.returncode != 0:
             logging.error(f"Push failed (commit is local):\n{p.stderr[-400:]}")
