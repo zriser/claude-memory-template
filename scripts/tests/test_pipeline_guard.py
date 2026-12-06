@@ -72,5 +72,58 @@ class SpawnsCarryTheGuards(unittest.TestCase):
             self.assertTrue("PIPELINE_SENTINEL" in src, f"{name} never uses the sentinel")
 
 
+class ManualToolsNeverLeakTheApiKey(unittest.TestCase):
+    """query.py and lint.py --contradictions: without --use-api the paid tier
+    never runs AND the key never reaches a Claude child process."""
+
+    def setUp(self):
+        patcher = mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "fake-key-for-test"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _capture(self):
+        seen = {}
+
+        def fake_pipe(prompt, timeout=0, **kw):
+            import os
+            seen["key"] = os.environ.get("ANTHROPIC_API_KEY")
+            seen["pipeline"] = os.environ.get(utils.PIPELINE_ENV_VAR)
+            seen["prompt"] = prompt
+            return "No contradictions detected."
+        return seen, fake_pipe
+
+    def test_query(self):
+        q = _env.load("query_guard_t", "query.py")
+        seen, fake = self._capture()
+        with mock.patch.object(q, "AGENT_SDK_AVAILABLE", False), \
+             mock.patch.object(q, "_load_all_articles", return_value={"a.md": "x"}), \
+             mock.patch.object(q, "_find_relevant", return_value=[("a.md", "x")]), \
+             mock.patch.object(q, "_query_with_api", side_effect=AssertionError("paid tier ran")), \
+             mock.patch.object(q, "call_claude_pipe", side_effect=fake):
+            q.run_query("anything", file_back=False)
+        self.assertIsNone(seen["key"])
+        self.assertEqual(seen["pipeline"], "1")
+        self.assertTrue(seen["prompt"].startswith(utils.PIPELINE_SENTINEL))
+
+    def test_lint_contradictions(self):
+        lint = _env.load("lint_guard_t", "lint.py")
+        seen, fake = self._capture()
+        with mock.patch.object(lint, "AGENT_SDK_AVAILABLE", False), \
+             mock.patch.object(lint, "_check_contradictions_with_api",
+                               side_effect=AssertionError("paid tier ran")), \
+             mock.patch.object(lint, "call_claude_pipe", side_effect=fake):
+            lint.check_contradictions({"brain/a.md": "x"})
+        self.assertIsNone(seen["key"])
+        self.assertEqual(seen["pipeline"], "1")
+        self.assertTrue(seen["prompt"].startswith(utils.PIPELINE_SENTINEL))
+
+    def test_use_api_passes_the_key_explicitly(self):
+        q = _env.load("query_guard_t2", "query.py")
+        with mock.patch.object(q, "AGENT_SDK_AVAILABLE", False), \
+             mock.patch.object(q, "_query_with_api", return_value="answer") as api:
+            self.assertEqual(q.run_query("anything", file_back=False, use_api=True), "answer")
+        self.assertEqual(api.call_args.kwargs["api_key"], "fake-key-for-test")
+
+
 if __name__ == "__main__":
     unittest.main()

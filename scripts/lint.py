@@ -413,13 +413,13 @@ ARTICLES:
 """
 
 
-def _check_contradictions_with_api(articles: dict[str, str]) -> str:
+def _check_contradictions_with_api(articles: dict[str, str], api_key: str | None = None) -> str:
     try:
         import anthropic
     except ImportError:
         return "ERROR: neither claude_agent_sdk nor anthropic package is installed"
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         return "ERROR: Fallback requires ANTHROPIC_API_KEY env var"
 
@@ -459,6 +459,9 @@ def check_contradictions(articles: dict[str, str], use_api: bool = False) -> lis
     # Every tier below may start a headless claude that runs SessionStart;
     # mark it so session-start stays silent for it and it is never flushed.
     os.environ[PIPELINE_ENV_VAR] = "1"
+    # Take the API key out of the environment so no Claude child (Tier 1 or
+    # 3) ever sees it; Tier 2 gets it explicitly, and only with --use-api.
+    saved_api_key = os.environ.pop("ANTHROPIC_API_KEY", None)
 
     # Tier 1: Agent SDK (reads vault directly with tools)
     if AGENT_SDK_AVAILABLE:
@@ -471,9 +474,9 @@ def check_contradictions(articles: dict[str, str], use_api: bool = False) -> lis
             )
 
     # Tier 2: ANTHROPIC_API_KEY — PAID, so only on an explicit --use-api.
-    if result is None and use_api and os.environ.get("ANTHROPIC_API_KEY"):
-        print("Tier 2 — ANTHROPIC_API_KEY", file=sys.stderr)
-        result = _check_contradictions_with_api(articles)
+    if result is None and use_api and saved_api_key:
+        print("Tier 2 — ANTHROPIC_API_KEY (PAID — explicit --use-api)", file=sys.stderr)
+        result = _check_contradictions_with_api(articles, api_key=saved_api_key)
 
     # Tier 3: claude -p subprocess
     if result is None:

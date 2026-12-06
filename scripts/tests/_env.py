@@ -23,6 +23,11 @@ for _k in ("OLLAMA_HOST", "CLAUDE_MEMORY_PIPELINE", "CLAUDE_MEMORY_WORKER",
     os.environ.pop(_k, None)
 
 SCRIPTS = Path(__file__).resolve().parent.parent
+# So a test module can `import utils` even when it runs on its own.
+import sys as _sys  # noqa: E402
+
+if str(SCRIPTS) not in _sys.path:
+    _sys.path.insert(0, str(SCRIPTS))
 
 
 def load(name: str, filename: str):

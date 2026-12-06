@@ -207,14 +207,14 @@ updated: {today}
     print(f"\nSaved to: {out_path}")
 
 
-def _query_with_api(question: str, file_back: bool) -> str | None:
+def _query_with_api(question: str, file_back: bool, api_key: str | None = None) -> str | None:
     """Fallback: keyword search + direct Anthropic API synthesis."""
     try:
         import anthropic
     except ImportError:
         return "ERROR: neither claude_agent_sdk nor anthropic package is installed"
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         return "ERROR: Fallback requires ANTHROPIC_API_KEY env var"
 
@@ -254,6 +254,9 @@ def run_query(question: str, file_back: bool, use_api: bool = False) -> str | No
     # mark it so session-start stays silent and it is never flushed. Here and
     # not in main(), so interactive mode is covered too.
     os.environ[PIPELINE_ENV_VAR] = "1"
+    # Take the API key out of the environment so no Claude child (Tier 1 or
+    # 3) ever sees it; Tier 2 gets it explicitly, and only with --use-api.
+    saved_api_key = os.environ.pop("ANTHROPIC_API_KEY", None)
     # Tier 1: Agent SDK (searches vault with file tools)
     if AGENT_SDK_AVAILABLE:
         print("Tier 1 — Claude Agent SDK (subscription credentials)\n", flush=True)
@@ -264,9 +267,9 @@ def run_query(question: str, file_back: bool, use_api: bool = False) -> str | No
 
     # Tier 2: ANTHROPIC_API_KEY (keyword search + API synthesis). PAID, so
     # only on an explicit --use-api, never because a key sits in the shell.
-    if use_api and os.environ.get("ANTHROPIC_API_KEY"):
-        print("Tier 2 — ANTHROPIC_API_KEY\n", flush=True)
-        result = _query_with_api(question, file_back)
+    if use_api and saved_api_key:
+        print("Tier 2 — ANTHROPIC_API_KEY (PAID — explicit --use-api)\n", flush=True)
+        result = _query_with_api(question, file_back, api_key=saved_api_key)
         if result and not result.startswith("ERROR"):
             return result
         print("Tier 2 failed, trying Tier 3...", flush=True)
