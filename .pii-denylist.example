@@ -9,6 +9,13 @@
 # Format: one extended regex per line. '#' comments allowed. Whole line is the
 # pattern — no inline comments.
 #
+# Both guards read every pattern, so each must be valid in BOTH grep -E (ERE)
+# and Python `re`: use [0-9] rather than \d, no backreferences or lookarounds.
+# POSIX classes like [[:digit:]] and [[:alpha:]] work in both (the write guard
+# translates the common ones). A pattern that doesn't compile is reported as
+# "pattern N invalid" (never its text) and screens nothing until fixed.
+# CRLF line endings are tolerated; whitespace-only lines count as blank.
+#
 # TWO SECTIONS, read by scripts/precommit-pii-check.sh (commit time) and
 # scripts/pretooluse-pii-guard.py (write time, before a file is written):
 #

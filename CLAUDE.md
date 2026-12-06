@@ -131,7 +131,7 @@ update all five (`grep -rniE 'rotat|privacy|never write|redact' CLAUDE.md script
    commit; `## WARN` patterns (comp phrasing, contact details) print an advisory
    and proceed. The real `.pii-denylist` is gitignored; it starts as a copy of
    the tracked `.pii-denylist.example`. **`scripts/pretooluse-pii-guard.py`**
-   applies the same list at write time (PreToolUse on Write|Edit), so a BLOCK
+   applies the same list at write time (PreToolUse on Write|Edit|MultiEdit), so a BLOCK
    value never lands in a file at all. Neither guard echoes the matched value.
 3. **`scripts/flush.py` EXTRACTION_PROMPT** — autonomous daily-log capture
 4. **`scripts/curate.py` PROMPT** — the weekly curation pass

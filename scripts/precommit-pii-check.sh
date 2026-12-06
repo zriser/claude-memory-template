@@ -43,12 +43,21 @@ DENYLIST="$VAULT/.pii-denylist"
 DL_NAME="$(basename "$DENYLIST")"
 
 # Collect staged additions once rather than re-running git diff per pattern.
-# Leading '+' stripped so patterns match raw content. FILES holds the same lines'
-# file names, line for line, so a hit can be reported by file without content.
+# Parsed with a small state machine: a `+++ ` line is a file header only
+# between `diff --git` and the first `@@`; inside a hunk every `+` line is
+# content, even one whose text itself starts with `+` or `++ `. The leading '+'
+# is stripped so patterns match raw content. FILES holds the same lines' file
+# names, line for line, so a hit can be reported by file without content.
 DIFF=$(git diff --cached --unified=0 --no-color)
-ADDED=$(printf '%s\n' "$DIFF" | grep -E '^\+[^+]' | cut -c2- || true)
-[[ -n "$ADDED" ]] || exit 0
-FILES=$(printf '%s\n' "$DIFF" | awk '/^\+\+\+ /{f=substr($0,7); next} /^\+[^+]/{print f}')
+PARSED=$(printf '%s\n' "$DIFF" | awk '
+    /^diff --git /      { inhunk = 0; next }
+    !inhunk && /^\+\+\+ / { f = substr($0, 5); sub(/^b\//, "", f); next }
+    /^@@/               { inhunk = 1; next }
+    inhunk && /^\+/     { print f "\t" substr($0, 2) }
+')
+[[ -n "$PARSED" ]] || exit 0
+ADDED=$(printf '%s\n' "$PARSED" | cut -f2-)
+FILES=$(printf '%s\n' "$PARSED" | cut -f1)
 
 # A denylist with no section markers predates the BLOCK/WARN split and is
 # treated as all-BLOCK — the old behavior. That is safe but noisy, and it
@@ -64,20 +73,29 @@ block_hits=""
 warn_hits=""
 lineno=0
 
-while IFS= read -r line; do
+invalid=""
+
+while IFS= read -r line || [[ -n "$line" ]]; do
     lineno=$((lineno + 1))
+    line="${line%$'\r'}"   # a denylist saved with CRLF endings
     # Section markers are comments too, so match them before skipping comments.
     case "$line" in
         '## BLOCK'*) section="BLOCK"; continue ;;
         '## WARN'*)  section="WARN";  continue ;;
     esac
-    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ -z "${line//[[:space:]]/}" || "$line" == \#* ]] && continue
 
     # `--` is required: patterns may legitimately start with '-' (e.g. the
     # PEM header `-----BEGIN ... PRIVATE KEY-----`), and without it grep parses
     # the pattern as an option, errors, and `|| true` swallows the failure —
     # silently disabling that pattern rather than failing loudly.
-    hits=$(printf '%s\n' "$ADDED" | grep -nE -- "$line" || true)
+    rc=0
+    hits=$(printf '%s\n' "$ADDED" | grep -nE -- "$line" 2>/dev/null) || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        # Never print the pattern itself, only its line number.
+        invalid+="pattern $lineno invalid"$'\n'
+        continue
+    fi
     [[ -n "$hits" ]] || continue
 
     # Never print the pattern or the matched text: BLOCK patterns are the live
@@ -95,6 +113,13 @@ while IFS= read -r line; do
         warn_hits+="$entry"
     fi
 done < "$DENYLIST"
+
+if [[ -n "$invalid" ]]; then
+    echo "── PII guard: $DL_NAME has patterns that are not valid ERE (skipped) ──" >&2
+    printf '%s' "$invalid" >&2
+    echo "Fix them: those lines screen nothing until they compile." >&2
+    echo "" >&2
+fi
 
 if [[ -n "$warn_hits" ]]; then
     echo "── PII guard: advisory (commit proceeds) ──" >&2
