@@ -57,13 +57,17 @@ class Detection(unittest.TestCase):
 
 
 class SpawnsCarryTheGuards(unittest.TestCase):
-    def test_claude_pipe_sets_env_and_drops_nothing_else(self):
-        with mock.patch.object(utils, "resolve_claude_cli", return_value="/bin/claude"), \
+    def test_claude_pipe_sets_env_and_strips_the_api_key(self):
+        with mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": "fake-key-for-test",
+                                            "SOME_OTHER_VAR": "kept"}), \
+             mock.patch.object(utils, "resolve_claude_cli", return_value="/bin/claude"), \
              mock.patch.object(utils.subprocess, "run",
                                return_value=mock.Mock(returncode=0, stdout="{}", stderr="")) as run:
             utils.call_claude_pipe("prompt")
         env = run.call_args.kwargs["env"]
         self.assertEqual(env.get(utils.PIPELINE_ENV_VAR), "1")
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertEqual(env.get("SOME_OTHER_VAR"), "kept")
 
     def test_every_pipeline_prompt_starts_with_the_sentinel(self):
         # The prompt constants of flush, compile, curate and lint all lead with it.

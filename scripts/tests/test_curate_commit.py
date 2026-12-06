@@ -1,6 +1,7 @@
 """curate.py commit_and_push: commits COMMIT_PATHS only (explicit pathspecs),
-leaves anything a session staged by hand alone, never pushes without an
-`origin` remote or with CLAUDE_MEMORY_NO_PUSH=1, and --commit-only never pushes.
+leaves anything a session staged by hand alone, pushes only with
+CLAUDE_MEMORY_PUSH=1 and an `origin` that isn't the public template, and
+--commit-only never pushes.
 
 Run: python3 -m unittest discover -s scripts/tests   (temp git repos only)
 """
@@ -90,22 +91,28 @@ class CommitPaths(unittest.TestCase):
             ns["commit_and_push"](push=True)
         return any(c[:2] == ["git", "push"] for c in calls)
 
+    def _origin(self, name: str = "vault.git") -> None:
+        base = Path(tempfile.mkdtemp(prefix="curate-remote-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        bare = base / name
+        bare.mkdir()
+        git(bare, "init", "-q", "--bare")
+        git(self.repo, "remote", "add", "origin", str(bare))
+
     def test_no_origin_means_no_push(self):
+        self.assertFalse(self._push_attempted({"CLAUDE_MEMORY_PUSH": "1"}))
+
+    def test_default_is_no_push_even_with_origin(self):
+        self._origin()
         self.assertFalse(self._push_attempted({}))
 
-    def test_no_push_env_means_no_push(self):
-        bare = Path(tempfile.mkdtemp(prefix="curate-remote-"))
-        self.addCleanup(shutil.rmtree, bare, True)
-        git(bare, "init", "-q", "--bare")
-        git(self.repo, "remote", "add", "origin", str(bare))
-        self.assertFalse(self._push_attempted({"CLAUDE_MEMORY_NO_PUSH": "1"}))
+    def test_push_opt_in_pushes(self):  # positive control for the tests around it
+        self._origin()
+        self.assertTrue(self._push_attempted({"CLAUDE_MEMORY_PUSH": "1"}))
 
-    def test_origin_pushes(self):  # positive control for the two tests above
-        bare = Path(tempfile.mkdtemp(prefix="curate-remote-"))
-        self.addCleanup(shutil.rmtree, bare, True)
-        git(bare, "init", "-q", "--bare")
-        git(self.repo, "remote", "add", "origin", str(bare))
-        self.assertTrue(self._push_attempted({"CLAUDE_MEMORY_NO_PUSH": "0"}))
+    def test_never_pushes_to_the_public_template(self):
+        self._origin("claude-memory-template.git")
+        self.assertFalse(self._push_attempted({"CLAUDE_MEMORY_PUSH": "1"}))
 
     def test_commit_only_never_pushes(self):
         src = (SCRIPTS / "curate.py").read_text(encoding="utf-8")

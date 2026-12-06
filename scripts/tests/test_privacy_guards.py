@@ -121,6 +121,55 @@ class CommitGuard(unittest.TestCase):
         self.assertNotIn("PII guard", r.stderr)
 
 
+class CommitGuardParsing(unittest.TestCase):
+    """Denylist and diff edge cases: CRLF, blank-looking lines, invalid
+    patterns, POSIX classes, and added lines whose text starts with '+'."""
+
+    def repo(self, denylist: str) -> GuardRepo:
+        g = GuardRepo()
+        self.addCleanup(g.close)
+        Path(g.repo, ".pii-denylist").write_bytes(denylist.encode())
+        return g
+
+    def test_added_line_starting_with_plus_is_screened(self):
+        g = GuardRepo()
+        self.addCleanup(g.close)
+        g.stage("p.md", f"+{SECRET}\n++ {SECRET}\n")
+        r = g.commit()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("2 staged line(s) in p.md", r.stderr)
+        self.assertNotIn(SECRET, r.stderr)
+
+    def test_crlf_denylist_still_blocks(self):
+        g = self.repo(f"## BLOCK\r\n{SECRET}\r\n## WARN\r\n{WARN_VALUE}\r\n")
+        g.stage("a.md", f"key {SECRET}\n")
+        r = g.commit()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("line 2: 1 staged line(s) in a.md", r.stderr)
+
+    def test_whitespace_only_line_is_blank(self):
+        g = self.repo(f"## BLOCK\n   \n\t\n{SECRET}\n")
+        g.stage("a.md", "a   b\tc\n")
+        r = g.commit()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("BLOCKED", r.stderr)
+
+    def test_invalid_pattern_is_reported_by_number_only(self):
+        bad = "zz" + "BROKEN(" + "zz"
+        g = self.repo(f"## BLOCK\n{bad}\n{SECRET}\n")
+        g.stage("a.md", f"{SECRET}\n")
+        r = g.commit()
+        self.assertNotEqual(r.returncode, 0)          # the valid pattern still blocks
+        self.assertIn("pattern 2 invalid", r.stderr)
+        self.assertNotIn(bad, r.stderr)
+        self.assertNotIn("BROKEN", r.stderr)
+
+    def test_posix_class_pattern(self):
+        g = self.repo("## BLOCK\nzzPOSIX[[:digit:]]{4}zz\n")
+        g.stage("a.md", "id zzPOSIX1234zz\n")
+        self.assertNotEqual(g.commit().returncode, 0)
+
+
 class CommitGuardFreshClone(unittest.TestCase):
     """No real .pii-denylist yet: the tracked example's credential shapes still apply."""
 
@@ -150,6 +199,43 @@ class WriteGuard(unittest.TestCase):
                               input=json.dumps(payload), capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout
+
+    def run_payload(self, tool_name: str, tool_input: dict) -> str:
+        proc = subprocess.run([sys.executable, str(self.vault / "scripts" / WRITE_GUARD.name)],
+                              input=json.dumps({"tool_name": tool_name, "tool_input": tool_input}),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_multiedit_edits_are_screened(self):
+        out = self.run_payload("MultiEdit", {
+            "file_path": str(self.vault / "brain" / "n.md"),
+            "edits": [{"old_string": "a", "new_string": "fine"},
+                      {"old_string": "b", "new_string": f"key {SECRET}"}]})
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertNotIn(SECRET, out)
+
+    def test_crlf_denylist(self):
+        (self.vault / ".pii-denylist").write_bytes(f"## BLOCK\r\n{SECRET}\r\n".encode())
+        out = self.run_guard(str(self.vault / "brain" / "n.md"), f"key {SECRET}")
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_invalid_pattern_reported_by_number_only(self):
+        bad = "zz" + "BROKEN(" + "zz"
+        (self.vault / ".pii-denylist").write_text(f"## BLOCK\n{bad}\n{SECRET}\n")
+        out = self.run_guard(str(self.vault / "brain" / "n.md"), "nothing here")
+        self.assertIn("pattern 2 invalid", json.loads(out)["systemMessage"])
+        self.assertNotIn("BROKEN", out)
+        out = self.run_guard(str(self.vault / "brain" / "n.md"), f"key {SECRET}")
+        data = json.loads(out)
+        self.assertEqual(data["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("pattern 2 invalid", data["systemMessage"])
+
+    def test_posix_class_matches_like_grep(self):
+        (self.vault / ".pii-denylist").write_text("## BLOCK\nzzPOSIX[[:digit:]]{4}zz\n")
+        out = self.run_guard(str(self.vault / "brain" / "n.md"), "id zzPOSIX1234zz")
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(self.run_guard(str(self.vault / "brain" / "n.md"), "id zzPOSIXabcdzz"), "")
 
     def test_block_denies_without_echo(self):
         out = self.run_guard(str(self.vault / "brain" / "n.md"), f"key {SECRET}")
@@ -197,6 +283,12 @@ class CurateLog(unittest.TestCase):
         self.assertNotIn(SECRET, out)
         self.assertIn("line 2: 1 staged line(s) in notes/a.md", out)
         self.assertIn("2 other stderr line(s) not logged", out)
+
+    def test_invalid_pattern_line_is_logged(self):
+        safe = _load_safe_commit_stderr()
+        out = safe("pattern 4 invalid\npattern 4 invalid: zzLEAKzz\n")
+        self.assertIn("pattern 4 invalid", out)
+        self.assertNotIn("zzLEAKzz", out)
 
     def test_real_guard_output_round_trip(self):
         safe = _load_safe_commit_stderr()

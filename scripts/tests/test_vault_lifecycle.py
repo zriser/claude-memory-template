@@ -125,6 +125,7 @@ class FreshVault(unittest.TestCase):
                 for h in g["hooks"]:
                     self.assertNotIn("~/claude-memory", h["command"])
                     self.assertIn(str(self.vault), h["command"])
+        self.assertEqual(hooks["PreToolUse"][0]["matcher"], "Write|Edit|MultiEdit")
 
     # ── a fresh vault passes its own checks ────────────────────────────────
     def test_self_check(self):
@@ -195,6 +196,41 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.py("archive-mover.py").returncode, 0)
         self.assertTrue((self.vault / "work/active/garden-planner.md").exists())
         self.assertIn("work/active/garden-planner", mem.read_text())
+
+    def test_archiving_a_prefix_slug_leaves_the_longer_one_alone(self):
+        mem = self.vault / "MEMORY.md"
+        mem.write_text(mem.read_text().replace(
+            "## Active Projects\n",
+            "## Active Projects\n- [app](work/active/app.md) — old one\n"
+            "- [app-v2](work/active/app-v2.md) — the live one\n"))
+        self.write("work/active/app.md",
+                   "---\ntitle: app\nstatus: archived\narchived_at: 2025-06-01\n---\nDone.\n")
+        self.write("work/active/app-v2.md", "---\ntitle: app-v2\nstatus: active\n---\nLive.\n")
+        ref = self.write("brain/decisions/rewrite.md",
+                         "---\ntitle: rewrite\n---\nOld: [[work/active/app]], [[work/active/app|the app]], "
+                         "(work/active/app.md).\nNew: [[work/active/app-v2]] and (work/active/app-v2.md).\n")
+        self.assertEqual(self.py("archive-mover.py").returncode, 0)
+        self.assertTrue((self.vault / "work/archive/2025/app.md").exists())
+        self.assertTrue((self.vault / "work/active/app-v2.md").exists())
+        text = mem.read_text()
+        self.assertIn("work/active/app-v2.md", text)
+        self.assertNotIn("(work/active/app.md)", text)
+        body = ref.read_text()
+        self.assertIn("[[work/archive/2025/app]]", body)
+        self.assertIn("[[work/archive/2025/app|the app]]", body)
+        self.assertIn("(work/archive/2025/app.md)", body)
+        self.assertIn("[[work/active/app-v2]]", body)
+        self.assertIn("(work/active/app-v2.md)", body)
+        self.assertNotIn("archive/2025/app-v2", body)
+
+    def test_prefix_slug_still_gets_indexed(self):
+        mem = self.vault / "MEMORY.md"
+        mem.write_text(mem.read_text().replace(
+            "## Active Projects\n", "## Active Projects\n- [app-v2](work/active/app-v2.md) — live\n"))
+        self.write("work/active/app-v2.md", "---\ntitle: app-v2\nstatus: active\n---\nx\n")
+        self.write("work/active/app.md", "---\ntitle: app\nstatus: active\n---\nx\n")
+        self.py("archive-mover.py")
+        self.assertIn("(work/active/app.md)", mem.read_text())
 
     def test_unindexed_active_note_gets_a_stub(self):
         self.write("work/active/bird-feeder.md", "---\ntitle: bird-feeder\nstatus: active\n---\nx\n")
@@ -278,6 +314,72 @@ class SetupOptions(unittest.TestCase):
             ours = [g for g in s["hooks"][event] if str(self.vault) + "/scripts/" in json.dumps(g)]
             self.assertEqual(len(ours), 1, event)
         self.assertTrue(list(settings.parent.glob("settings.json.bak-*")))
+
+    def test_merge_settings_replaces_an_old_vault_path(self):
+        import json
+        settings = self.home / ".claude" / "settings.json"
+        old = "/old/place/claude-memory/scripts/"
+        mine = {"hooks": {
+            "SessionStart": [{"matcher": "", "hooks": [
+                {"type": "command", "command": f"python3 {old}session-start.py"},
+                {"type": "command", "command": "echo unrelated"}]}],
+            "PreCompact": [{"matcher": "", "hooks": [
+                {"type": "command", "command": f"python3 {old}pre-compact-backup.py"}]}],
+            "SessionEnd": [{"matcher": "", "hooks": [
+                {"type": "command", "command": f"bash -c 'python3 {old}flush.py &'"}]}],
+            "PreToolUse": [{"matcher": "Write|Edit", "hooks": [
+                {"type": "command", "command": f"python3 {old}pretooluse-pii-guard.py"}]},
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "my-bash-check"}]}],
+        }}
+        settings.write_text(json.dumps(mine))
+        self.setup("--merge-settings")
+        text = settings.read_text()
+        self.assertNotIn("/old/place", text)
+        s = json.loads(text)
+        for event in ("SessionStart", "PreCompact", "SessionEnd", "PreToolUse"):
+            ours = [g for g in s["hooks"][event] if str(self.vault) + "/scripts/" in json.dumps(g)]
+            self.assertEqual(len(ours), 1, event)
+        self.assertIn("echo unrelated", json.dumps(s["hooks"]["SessionStart"]))
+        self.assertIn("my-bash-check", json.dumps(s["hooks"]["PreToolUse"]))
+        guard = [g for g in s["hooks"]["PreToolUse"] if "pii-guard" in json.dumps(g)]
+        self.assertEqual(guard[0]["matcher"], "Write|Edit|MultiEdit")
+        self.assertEqual([p.name for p in settings.parent.glob(".settings.*.tmp")], [])
+
+    def test_merge_settings_malformed_file_is_left_alone(self):
+        settings = self.home / ".claude" / "settings.json"
+        bad = '{"model": "x",, }\n'
+        settings.write_text(bad)
+        r = self.setup("--merge-settings")
+        self.assertIn("not valid JSON", r.stdout)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertEqual(settings.read_text(), bad)
+        backups = list(settings.parent.glob("settings.json.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), bad)
+
+    def test_unchanged_settings_are_not_rewritten(self):
+        self.setup("--merge-settings")
+        settings = self.home / ".claude" / "settings.json"
+        first = settings.read_text()
+        r = self.setup("--merge-settings")
+        self.assertIn("already wired", r.stdout)
+        self.assertEqual(settings.read_text(), first)
+
+    def test_bad_vault_paths_are_refused_before_anything_is_created(self):
+        for name in ("has space", "a&b", "a|b"):
+            target = self.tmp / name
+            r = subprocess.run(["bash", str(REPO / "setup-new-vault.sh"), "--vault", str(target),
+                                "--yes", "--no-venv"], capture_output=True, text=True,
+                               timeout=60, env=self.env, stdin=subprocess.DEVNULL)
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn("must not contain", r.stderr, name)
+            self.assertFalse(target.exists(), name)
+
+    def test_vault_path_is_escaped_in_sed(self):
+        self.vault = self.tmp / "odd\\name"
+        self.setup()
+        self.assertIn(str(self.vault) + "/scripts/recall.py",
+                      (self.vault / ".claude/commands/recall.md").read_text())
 
     def test_links_never_clobber_and_are_idempotent(self):
         claude_md = self.home / ".claude" / "CLAUDE.md"

@@ -1,6 +1,6 @@
 """session-start.py: the SessionStart brief.
 
-Pins the contract: alerts come first and are never trimmed, the drift alert is
+Pins the contract: alerts come first and are trimmed last, the drift alert is
 collapsed to one line, the pickup count is a single line, the per-project
 working notes appear only for the matching cwd, the whole output fits the byte
 budget (trimming the least load-bearing sections first), a CLAUDE.md that
@@ -125,6 +125,28 @@ class Brief(unittest.TestCase):
         self.assertIn("m" * 3000, out)  # Active Projects goes first
         self.assertIn("## Active Projects", out)
 
+    def test_omitted_line_never_longer_than_the_section(self):
+        alert = "## ⚠ PIPELINE ALERTS\n" + "a" * 100
+        tiny = "## Active Projects\nshort"
+        budget = len(alert.encode()) + 3
+        out = ss._fit_budget([alert, tiny], budget=budget)
+        self.assertLessEqual(len(out.encode()), budget)
+        self.assertNotIn("omitted", out)
+        self.assertIn("a" * 100, out)
+
+    def test_never_trimmed_sections_alone_over_budget(self):
+        alert = "## ⚠ PIPELINE ALERTS\n" + "a" * 5000
+        resume = "## ⏩ Resume\n" + "r" * 100
+        out = ss._fit_budget([alert, resume, "## Vault Status\n" + "v" * 300], budget=1000)
+        self.assertLessEqual(len(out.encode()), 1000)
+        self.assertTrue(out.startswith("## ⚠ PIPELINE ALERTS"))
+        self.assertIn("trimmed to fit", out)
+
+    def test_multibyte_text_stays_within_budget(self):
+        out = ss._fit_budget(["## ⚠ PIPELINE ALERTS\n" + "—" * 2000], budget=500)
+        self.assertLessEqual(len(out.encode()), 500)
+        out.encode("utf-8")  # still valid text
+
     def test_memory_import_suppresses_head(self):
         proj = self.v.root / "proj"
         proj.mkdir()
@@ -139,29 +161,72 @@ class Brief(unittest.TestCase):
         self.assertEqual(self.v.run(env={"CLAUDE_MEMORY_PIPELINE": "1"}), "")
 
 
+GIT_IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+
 class Housekeeping(unittest.TestCase):
     def setUp(self):
         self.v = Vault()
         self.addCleanup(self.v.close)
-        old = time.time() - 90 * 86400
+        self.old = time.time() - 90 * 86400
         self.done = self.v.write("daily/2025-01-01.md", "---\ncompiled: true\n---\nold\n")
         self.open = self.v.write("daily/2025-01-02.md", "---\ncompiled: false\n---\nold\n")
         self.backup = self.v.write("sessions/backup-20250101-000000.jsonl", "{}\n")
-        for p in (self.done, self.open, self.backup):
-            os.utime(p, (old, old))
+        self.age(self.done, self.open, self.backup)
 
-    def test_prunes_only_compiled_logs_and_old_backups(self):
+    def age(self, *paths):
+        for p in paths:
+            os.utime(p, (self.old, self.old))
+
+    def git(self, *args):
+        r = subprocess.run(["git", "-C", str(self.v.vault), *args], capture_output=True,
+                           text=True, env=dict(os.environ, **GIT_IDENT))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def commit_all(self):
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+
+    def test_prunes_only_committed_compiled_logs_and_old_backups(self):
+        self.commit_all()
         self.v.run()
         self.assertFalse(self.done.exists())
         self.assertTrue(self.open.exists())
         self.assertFalse(self.backup.exists())
 
+    def test_never_deletes_outside_git(self):
+        self.v.run()
+        self.assertTrue(self.done.exists())
+        self.assertFalse(self.backup.exists())  # backups are gitignored anyway
+
+    def test_keeps_compiled_log_never_committed(self):
+        self.commit_all()
+        late = self.v.write("daily/2025-01-03.md", "---\ncompiled: true\n---\nnever committed\n")
+        staged = self.v.write("daily/2025-01-04.md", "---\ncompiled: true\n---\nstaged only\n")
+        self.git("add", "daily/2025-01-04.md")
+        self.age(late, staged)
+        self.v.run()
+        self.assertTrue(late.exists())
+        self.assertTrue(staged.exists())
+        self.assertFalse(self.done.exists())
+
+    def test_keeps_committed_log_with_local_changes(self):
+        self.commit_all()
+        self.done.write_text("---\ncompiled: true\n---\nold, plus an uncommitted edit\n")
+        self.age(self.done)
+        self.v.run()
+        self.assertTrue(self.done.exists())
+
     def test_zero_disables_pruning(self):
+        self.commit_all()
         self.v.run(env={"CLAUDE_MEMORY_PRUNE_DAILY_DAYS": "0", "CLAUDE_MEMORY_BACKUP_KEEP_DAYS": "0"})
         self.assertTrue(self.done.exists())
         self.assertTrue(self.backup.exists())
 
     def test_pipeline_session_does_no_housekeeping(self):
+        self.commit_all()
         self.v.run(env={"CLAUDE_MEMORY_PIPELINE": "1"})
         self.assertTrue(self.done.exists())
 
