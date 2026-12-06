@@ -20,8 +20,8 @@
 #   --link-commands     symlink each vault command and agent into ~/.claude/{commands,agents}/
 #                       (never replaces an existing file)
 #   --merge-settings    add the vault's hooks to ~/.claude/settings.json (backup
-#                       first; earlier entries for the same vault scripts, even
-#                       from an old vault path, are replaced, never duplicated)
+#                       first; this system's earlier entries, even from an old
+#                       vault path, are replaced and listed; other hooks kept)
 #   --install-timers    run scripts/install-timers.sh at the end
 #
 # Nothing here pushes anywhere or creates remote repos.
@@ -452,9 +452,9 @@ ok "hooks/settings.generated.json (your paths)"
 SETTINGS="$HOME/.claude/settings.json"
 if [ "$MERGE_SETTINGS" = 1 ] || { [ "$YES" = 0 ] && yesno "  Merge these hooks into $SETTINGS now (a backup is made)?"; }; then
   mkdir -p "$HOME/.claude"
-  "$PYTHON" - "$SETTINGS" "$GEN" <<'PYEOF'
+  "$PYTHON" - "$SETTINGS" "$GEN" "$VAULT" <<'PYEOF'
 import json, os, re, shutil, sys, tempfile, time
-settings, gen = sys.argv[1:3]
+settings, gen, vault = sys.argv[1:4]
 new_hooks = json.load(open(gen, encoding="utf-8"))["hooks"]
 
 s, before = {}, None
@@ -473,26 +473,54 @@ if os.path.exists(settings):
         print(f"     Fix it, then rerun with --merge-settings, or merge {gen} by hand.")
         sys.exit(0)
 
+_SCRIPT_REF = re.compile(r"""((?:~|/)[^\s'"]*?)/scripts/([\w.-]+\.(?:py|sh))""")
+this_vault = os.path.realpath(vault)
+
 def script_names(groups):
     """The vault scripts a list of hook groups runs (e.g. flush.py)."""
-    text = json.dumps(groups)
-    return set(re.findall(r"/scripts/([\w.-]+\.(?:py|sh))", text))
+    return {name for _, name in _SCRIPT_REF.findall(json.dumps(groups))}
+
+def is_claude_memory_dir(root: str) -> bool:
+    """Is `root` (the folder holding scripts/) an install of this system?
+
+    - this vault itself (resolved), or
+    - a folder that still exists and carries the template's markers
+      (scripts/utils.py, scripts/session-start.py and setup-new-vault.sh), or
+    - a folder that no longer exists (a moved or deleted vault) whose path
+      names claude-memory.
+    A path that exists without the markers is someone else's project and is
+    never touched, whatever its scripts are called.
+    """
+    root = os.path.expanduser(root)
+    real = os.path.realpath(root)
+    if real == this_vault:
+        return True
+    if os.path.exists(root):
+        return all(os.path.isfile(os.path.join(root, m)) for m in
+                   ("scripts/utils.py", "scripts/session-start.py", "setup-new-vault.sh"))
+    return "claude-memory" in root
+
+def runs_our_script(command: str, names: set) -> bool:
+    return any(name in names and is_claude_memory_dir(root)
+               for root, name in _SCRIPT_REF.findall(command))
 
 hooks = s.setdefault("hooks", {})
-replaced, added = [], []
+replaced, added, replaced_cmds = [], [], []
 for event, groups in new_hooks.items():
     ours = script_names(groups)
     kept, dropped = [], 0
     for g in hooks.get(event, []):
         entries = g.get("hooks", []) if isinstance(g, dict) else []
         # A hook entry is this vault's (from this or a previous vault path)
-        # when its command runs one of the same vault scripts.
+        # when its command runs one of the same scripts from a claude-memory
+        # install. Every other entry, and every other key, is kept as is.
         mine = [h for h in entries
-                if isinstance(h, dict) and script_names([h.get("command", "")]) & ours]
+                if isinstance(h, dict) and runs_our_script(str(h.get("command", "")), ours)]
         if not mine:
             kept.append(g)
             continue
         dropped += len(mine)
+        replaced_cmds += [f"{event}: {h.get('command', '')}" for h in mine]
         rest = [h for h in entries if h not in mine]
         if rest:
             kept.append({**g, "hooks": rest})
@@ -521,6 +549,8 @@ if added:
 if replaced:
     msg.append("replaced this vault's earlier hooks for " + ", ".join(replaced))
 print("  ✓ merged: " + "; ".join(msg))
+for cmd in replaced_cmds:
+    print(f"     replaced  {cmd}")
 PYEOF
 else
   note "settings merge (do it by hand from hooks/settings.generated.json, or rerun with --merge-settings)"

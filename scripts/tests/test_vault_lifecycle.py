@@ -223,6 +223,14 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("(work/active/app-v2.md)", body)
         self.assertNotIn("archive/2025/app-v2", body)
 
+    def test_escaped_pipe_alias_in_a_table_is_rewritten(self):
+        self.write("work/active/garden.md",
+                   "---\ntitle: garden\nstatus: archived\narchived_at: 2025-06-01\n---\nDone.\n")
+        ref = self.write("dashboard/projects.md",
+                         "| project | note |\n|---|---|\n| garden | [[work/active/garden\\|the garden]] |\n")
+        self.assertEqual(self.py("archive-mover.py").returncode, 0)
+        self.assertIn("[[work/archive/2025/garden\\|the garden]]", ref.read_text())
+
     def test_prefix_slug_still_gets_indexed(self):
         mem = self.vault / "MEMORY.md"
         mem.write_text(mem.read_text().replace(
@@ -344,6 +352,36 @@ class SetupOptions(unittest.TestCase):
         guard = [g for g in s["hooks"]["PreToolUse"] if "pii-guard" in json.dumps(g)]
         self.assertEqual(guard[0]["matcher"], "Write|Edit|MultiEdit")
         self.assertEqual([p.name for p in settings.parent.glob(".settings.*.tmp")], [])
+
+    def test_merge_settings_only_replaces_claude_memory_installs(self):
+        import json
+        settings = self.home / ".claude" / "settings.json"
+        mine_proj = self.home / "myproj" / "scripts"
+        mine_proj.mkdir(parents=True)
+        (mine_proj / "flush.py").write_text("# the user's own flush\n")
+        old_install = self.tmp / "notes-old"      # a moved vault, not named claude-memory
+        (old_install / "scripts").mkdir(parents=True)
+        for m in ("scripts/utils.py", "scripts/session-start.py", "setup-new-vault.sh"):
+            (old_install / m).write_text("# marker\n")
+        unrelated = [
+            "python3 ~/myproj/scripts/flush.py --mine",
+            "python3 /opt/tools/scripts/flush.py",
+        ]
+        old_cmd = f"bash -c 'python3 {old_install}/scripts/flush.py &'"
+        settings.write_text(json.dumps({"hooks": {"SessionEnd": [
+            {"matcher": "", "hooks": [{"type": "command", "command": c} for c in unrelated]},
+            {"matcher": "", "hooks": [{"type": "command", "command": old_cmd}]},
+        ]}}))
+        r = self.setup("--merge-settings")
+        text = settings.read_text()
+        for c in unrelated:
+            self.assertIn(json.dumps(c), text)
+            self.assertNotIn(f"replaced  SessionEnd: {c}", r.stdout)
+        self.assertNotIn(str(old_install), text)
+        self.assertIn(f"replaced  SessionEnd: {old_cmd}", r.stdout)
+        ours = [g for g in json.loads(text)["hooks"]["SessionEnd"]
+                if str(self.vault) + "/scripts/" in json.dumps(g)]
+        self.assertEqual(len(ours), 1)
 
     def test_merge_settings_malformed_file_is_left_alone(self):
         settings = self.home / ".claude" / "settings.json"

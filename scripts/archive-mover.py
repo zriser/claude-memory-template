@@ -78,11 +78,12 @@ def _target_re(rel: str) -> re.Pattern:
     A bare substring test would treat work/active/app as a prefix of
     work/active/app-v2 and rewrite or delete the wrong project's links. The
     target must start at a boundary and end at .md, ], ), |, #, a quote, a
-    backtick, whitespace or the end of the line.
+    backtick, whitespace, a backslash (the escaped pipe of a link inside an
+    Obsidian table: [[path\\|alias]]) or the end of the line.
     """
     no_ext = rel.removesuffix(".md")
     return re.compile(
-        r"(?<![\w.-])" + re.escape(no_ext) + r"(?=\.md(?![\w-])|[\])|#`'\"\s]|$)",
+        r"(?<![\w.-])" + re.escape(no_ext) + r"(?=\.md(?![\w-])|[\])|#`'\"\s\\]|$)",
         re.MULTILINE,
     )
 
