@@ -1,0 +1,281 @@
+"""End to end on a fresh vault: setup-new-vault.sh builds the full taxonomy and
+is idempotent; a fresh vault passes its own checks; the archive lifecycle,
+/pickup, the drift alert, install-timers rendering and the optional repo audit
+all work against it.
+
+Everything runs with HOME pointed at a temp dir, --no-venv (no pip, no network)
+and no settings merge, links or timers. Nothing touches your real ~/.claude,
+~/.config or systemd.
+
+Run: python3 -m unittest discover -s scripts/tests
+"""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _env  # noqa: E402
+
+REPO = _env.SCRIPTS.parent
+TAXONOMY = [
+    "brain/people", "brain/vendors", "brain/decisions", "brain/architecture", "brain/ops",
+    "brain/concepts", "brain/reference", "brain/mcp-servers", "brain/skills",
+    "patterns", "mistakes", "wiki", "daily", "raw", "work/active", "work/archive",
+    "work/working", "work/pickup", "sessions", "templates", "dashboard", "dropzone",
+    "dropzone/private", "scripts/systemd", "scripts/tests", ".claude/agents", ".claude/commands",
+]
+SEEDS = ["MEMORY.md", "CLAUDE.md", ".claude/CLAUDE.md", "brain/reference/structure-map.md",
+         "sessions/compile-log.md", "wiki/index.md", "brain/mcp-servers/index.md",
+         "brain/skills/index.md", ".pii-denylist", ".pii-denylist.example",
+         "hooks/settings.generated.json", ".gitignore"]
+
+
+def _snapshot(root: Path) -> dict[str, str]:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if ".git" in p.relative_to(root).parts or "__pycache__" in p.parts:
+            continue
+        rel = str(p.relative_to(root))
+        out[rel] = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "dir"
+    return out
+
+
+class FreshVault(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="vault-lifecycle-"))
+        cls.home = cls.tmp / "home"
+        cls.home.mkdir()
+        cls.vault = cls.tmp / "vault"
+        cls.env = {k: v for k, v in os.environ.items()
+                   if k not in ("CLAUDE_MEMORY_PIPELINE", "CLAUDE_MEMORY_WORKER")}
+        cls.env.update({"HOME": str(cls.home),
+                        "CLAUDE_MEMORY_CONFIG": str(cls.home / ".config/claude-memory/env"),
+                        "CLAUDE_MEMORY_STATE_DIR": str(cls.tmp / "state"),
+                        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"})
+        cls.first = cls.setup_run()
+        cls.snap1 = _snapshot(cls.vault)
+        cls.second = cls.setup_run()
+        cls.snap2 = _snapshot(cls.vault)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @classmethod
+    def setup_run(cls):
+        return subprocess.run(
+            ["bash", str(REPO / "setup-new-vault.sh"), "--vault", str(cls.vault), "--yes",
+             "--no-venv", "--owner", "Alex Example"],
+            capture_output=True, text=True, timeout=120, env=cls.env, stdin=subprocess.DEVNULL)
+
+    def py(self, script: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(self.vault / "scripts" / script), *args],
+                              capture_output=True, text=True, timeout=120, env=self.env,
+                              cwd=str(self.vault), stdin=subprocess.DEVNULL)
+
+    # ── setup ───────────────────────────────────────────────────────────────
+    def test_setup_succeeds_twice_and_is_idempotent(self):
+        self.assertEqual(self.first.returncode, 0, self.first.stdout + self.first.stderr)
+        self.assertEqual(self.second.returncode, 0, self.second.stdout + self.second.stderr)
+        self.assertEqual(self.snap1, self.snap2)
+
+    def test_taxonomy_and_seeds(self):
+        for d in TAXONOMY:
+            self.assertTrue((self.vault / d).is_dir(), d)
+        for f in SEEDS:
+            self.assertTrue((self.vault / f).is_file(), f)
+        self.assertIn("## Learned (auto)",
+                      (self.vault / "brain/reference/structure-map.md").read_text())
+        self.assertIn("## Active Projects", (self.vault / "MEMORY.md").read_text())
+        self.assertIn("Alex Example", (self.vault / "CLAUDE.md").read_text())
+        self.assertEqual(oct((self.vault / ".pii-denylist").stat().st_mode & 0o777), "0o600")
+
+    def test_pre_commit_guard_installed(self):
+        hook = self.vault / ".git" / "hooks" / "pre-commit"
+        self.assertTrue(os.access(hook, os.X_OK))
+        self.assertIn("precommit-pii-check.sh", hook.read_text())
+
+    def test_nothing_written_outside_vault_but_config(self):
+        made = sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*") if p.is_file())
+        self.assertEqual(made, [".config/claude-memory/env"])
+
+    def test_commands_point_at_this_vault(self):
+        text = (self.vault / ".claude/commands/recall.md").read_text()
+        self.assertIn(str(self.vault) + "/scripts/recall.py", text)
+        self.assertNotIn("~/claude-memory", text)
+
+    def test_generated_hooks_use_real_paths(self):
+        import json
+        hooks = json.loads((self.vault / "hooks/settings.generated.json").read_text())["hooks"]
+        self.assertEqual(set(hooks), {"SessionStart", "PreCompact", "SessionEnd", "PreToolUse"})
+        for groups in hooks.values():
+            for g in groups:
+                for h in g["hooks"]:
+                    self.assertNotIn("~/claude-memory", h["command"])
+                    self.assertIn(str(self.vault), h["command"])
+
+    # ── a fresh vault passes its own checks ────────────────────────────────
+    def test_self_check(self):
+        drift = self.py("check-vault-drift.py")
+        self.assertEqual(drift.returncode, 0, drift.stdout + drift.stderr)
+        self.assertIn("clean", drift.stdout)
+        lint = self.py("lint.py")
+        self.assertEqual(lint.returncode, 0, lint.stderr)
+        self.assertIn("Total issues: 0", lint.stdout)
+        mover = self.py("archive-mover.py")
+        self.assertEqual(mover.returncode, 0, mover.stderr)
+        start = subprocess.run([sys.executable, str(self.vault / "scripts/session-start.py")],
+                               input='{"cwd": "/tmp"}', capture_output=True, text=True,
+                               timeout=60, env=self.env)
+        self.assertEqual(start.returncode, 0, start.stderr)
+        self.assertIn("## Memory Index", start.stdout)
+        recall = self.py("recall.py", "structure map", "-k", "3")
+        self.assertEqual(recall.returncode, 0, recall.stdout)
+        self.assertIn("brain/reference/structure-map.md", recall.stdout)
+        self.assertIn("keyword search only", recall.stdout)
+
+
+class Lifecycle(unittest.TestCase):
+    """Archive moves, pickup and the drift alert, on a vault built by setup."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vault-ops-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "home").mkdir()
+        self.vault = self.tmp / "vault"
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("CLAUDE_MEMORY_PIPELINE", "CLAUDE_MEMORY_WORKER")}
+        self.env.update({"HOME": str(self.tmp / "home"),
+                         "CLAUDE_MEMORY_CONFIG": str(self.tmp / "no-config"),
+                         "CLAUDE_MEMORY_STATE_DIR": str(self.tmp / "state")})
+        r = subprocess.run(["bash", str(REPO / "setup-new-vault.sh"), "--vault", str(self.vault),
+                            "--yes", "--no-venv"], capture_output=True, text=True, timeout=120,
+                           env=self.env, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def write(self, rel: str, text: str) -> Path:
+        p = self.vault / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def py(self, script: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(self.vault / "scripts" / script), *args],
+                              capture_output=True, text=True, timeout=120, env=self.env,
+                              stdin=subprocess.DEVNULL)
+
+    def test_archive_and_resurrect(self):
+        mem = self.vault / "MEMORY.md"
+        mem.write_text(mem.read_text().replace(
+            "## Active Projects\n", "## Active Projects\n- [garden-planner](work/active/garden-planner.md) — demo\n"))
+        self.write("work/active/garden-planner.md",
+                   "---\ntitle: garden-planner\nstatus: archived\narchived_at: 2025-06-01\n---\nDone.\n")
+        self.write("brain/decisions/raised-beds.md",
+                   "---\ntitle: raised beds\n---\nSee [[work/active/garden-planner]].\n")
+        self.assertEqual(self.py("archive-mover.py").returncode, 0)
+        moved = self.vault / "work/archive/2025/garden-planner.md"
+        self.assertTrue(moved.exists())
+        self.assertNotIn("garden-planner", mem.read_text())
+        self.assertIn("[[work/archive/2025/garden-planner]]",
+                      (self.vault / "brain/decisions/raised-beds.md").read_text())
+        # Resurrect: the agent flips status back; the mover brings it home and re-indexes.
+        moved.write_text(moved.read_text().replace("status: archived", "status: active"))
+        self.assertEqual(self.py("archive-mover.py").returncode, 0)
+        self.assertTrue((self.vault / "work/active/garden-planner.md").exists())
+        self.assertIn("work/active/garden-planner", mem.read_text())
+
+    def test_unindexed_active_note_gets_a_stub(self):
+        self.write("work/active/bird-feeder.md", "---\ntitle: bird-feeder\nstatus: active\n---\nx\n")
+        self.py("archive-mover.py")
+        self.assertIn("work/active/bird-feeder", (self.vault / "MEMORY.md").read_text())
+
+    def test_pickup_save_count_clear(self):
+        self.write("work/active/recipe-app.md", "---\ntitle: recipe-app\n---\nx\n")
+        self.assertEqual(self.py("pickup.py", "--slugs").stdout.split(), ["recipe-app"])
+        self.assertEqual(self.py("pickup.py", "--count").stdout, "")
+        self.write("work/pickup/recipeapp.md",
+                   f"---\nproject: recipeapp\nsaved: {datetime.date.today().isoformat()}T09:00\n---\n"
+                   "**Resume point:** finish the importer\n")
+        self.assertIn("1 saved pickup", self.py("pickup.py", "--count").stdout)
+        listing = self.py("pickup.py").stdout
+        self.assertIn("recipe-app", listing)  # drifted slug anchored to the active stem
+        self.assertIn("finish the importer", listing)
+        self.assertEqual(self.py("pickup.py", "--clear", "recipe-app").returncode, 0)
+        self.assertEqual(self.py("pickup.py", "--count").stdout, "")
+
+    def test_pickup_aliases(self):
+        self.write("work/active/home-server.md", "---\ntitle: home-server\n---\nx\n")
+        self.write("work/project-aliases.json", '{"nas-rebuild": "home-server"}')
+        self.write("work/pickup/nas-rebuild.md", "---\nproject: nas-rebuild\nsaved: 2026-01-01T09:00\n---\nx\n")
+        self.assertIn("home-server", self.py("pickup.py").stdout)
+
+    def test_drift_alert_written_and_cleared(self):
+        p = self.write("brain/ops/router-firmware.md",
+                       "---\ntitle: router firmware\ncreated: 2025-01-01\nupdated: 2025-01-01\n"
+                       "review-by: 2025-02-01\n---\nPinned to the current release.\n")
+        self.py("check-vault-drift.py")
+        alert = self.vault / "ALERT-vault-drift.md"
+        self.assertTrue(alert.exists())
+        self.assertIn("router-firmware", alert.read_text())
+        p.write_text(p.read_text().replace("review-by: 2025-02-01\n", ""))
+        self.py("check-vault-drift.py")
+        self.assertFalse(alert.exists())
+
+
+class TimersAndAudit(unittest.TestCase):
+    def test_install_timers_render_mode(self):
+        out = Path(tempfile.mkdtemp(prefix="units-"))
+        self.addCleanup(shutil.rmtree, out, True)
+        r = subprocess.run(["bash", str(REPO / "scripts/install-timers.sh"), "--render", str(out),
+                            "--python", "/usr/bin/python3", "--with-repo-audit"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        names = sorted(p.name for p in out.iterdir())
+        self.assertEqual(len(names), 10, names)
+        for p in out.iterdir():
+            text = p.read_text()
+            self.assertNotIn("@VAULT@", text)
+            self.assertNotIn("@PYTHON@", text)
+        svc = (out / "claude-memory-compile.service").read_text()
+        self.assertIn("Environment=CLAUDE_MEMORY_EMBED_BY_UNIT=1", svc)
+        self.assertIn("curate.py --commit-only", svc)
+        self.assertIn("SuccessExitStatus=0 1", (out / "claude-memory-gapcheck.service").read_text())
+
+    def test_repo_audit_off_by_default_and_works_when_set(self):
+        tmp = Path(tempfile.mkdtemp(prefix="repo-audit-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_MEMORY_PROJECTS_DIR"}
+        r = subprocess.run([sys.executable, str(REPO / "scripts/repo-audit.py"), "--dry-run"],
+                           capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("not set", r.stdout)
+        repo = tmp / "projects" / "demo"
+        repo.mkdir(parents=True)
+        g = dict(env, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                 GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        subprocess.run(["git", "init", "-q"], cwd=repo, env=g)
+        (repo / "a.txt").write_text("a")
+        subprocess.run(["git", "add", "a.txt"], cwd=repo, env=g)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=g)
+        (repo / "b.txt").write_text("b")
+        r = subprocess.run([sys.executable, str(REPO / "scripts/repo-audit.py"), "--dry-run"],
+                           capture_output=True, text=True, timeout=60,
+                           env=dict(env, CLAUDE_MEMORY_PROJECTS_DIR=str(tmp / "projects")))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("| demo |", r.stdout)
+        self.assertIn("1 uncommitted", r.stdout)
+        self.assertIn("no upstream", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
