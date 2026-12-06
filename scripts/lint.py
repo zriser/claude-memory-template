@@ -7,11 +7,12 @@ with pure Python — no AI required.
 
 The --contradictions flag uses Claude to find semantic inconsistencies:
   Primary:  claude_agent_sdk  (Claude Code credentials, no API key)
-  Fallback: anthropic SDK     (requires ANTHROPIC_API_KEY)
+  Fallback: anthropic SDK     (PAID; only with --use-api and ANTHROPIC_API_KEY)
+  Last:     claude -p         (subscription)
 
 Usage:
   python3 lint.py
-  python3 lint.py --contradictions
+  python3 lint.py --contradictions [--use-api]
   python3 lint.py --broken-only
   python3 lint.py --stale-only
 """
@@ -26,7 +27,12 @@ import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from utils import call_claude_pipe, AGENT_SDK_AVAILABLE as _SDK_AVAIL  # noqa: E402
+from utils import (  # noqa: E402
+    call_claude_pipe,
+    AGENT_SDK_AVAILABLE as _SDK_AVAIL,
+    PIPELINE_ENV_VAR,
+    PIPELINE_SENTINEL,
+)
 
 VAULT = Path(__file__).parent.parent
 STALE_DAYS = 90
@@ -41,12 +47,32 @@ SEARCH_DIRS = [
     VAULT / "sessions",
     VAULT / "dashboard",
     VAULT / "templates",
+    # dropzone/ and raw/ are loaded so links TO them resolve, and excluded
+    # below so they are not held to content standards — otherwise every link
+    # into a dropzone handoff folder reports broken even though it exists.
+    VAULT / "dropzone",
+    VAULT / "raw",
 ]
 
 # Folders whose contents are loaded (so they resolve wikilinks TO them) but
 # excluded from orphan + missing-frontmatter + stale checks — they're tooling
 # or scaffolding, not curated content:
-EXCLUDED_FROM_CHECKS = {"dashboard", "templates", "raw"}
+EXCLUDED_FROM_CHECKS = {"dashboard", "templates", "raw", "dropzone"}
+
+# Same exemption, but for scaffolding that lives UNDER a curated folder, so the
+# top-level name can't carry it: `work/` holds curated project notes AND two
+# machine-written scratchpads. Both are rolling session state with no
+# frontmatter and no inbound links by design — holding them to content
+# standards produced 51 permanent false positives, which is how a linter
+# teaches you to stop reading it.
+EXCLUDED_PATH_PREFIXES = ("work/working/", "work/pickup/")
+
+
+def _is_scaffolding(path: str) -> bool:
+    """True for folders loaded as link targets but exempt from content checks."""
+    return path.split("/", 1)[0] in EXCLUDED_FROM_CHECKS or path.startswith(
+        EXCLUDED_PATH_PREFIXES
+    )
 
 # Root-level meta files — loaded so they count as linkers in orphan checks,
 # but never held to frontmatter / stale / orphan content standards themselves:
@@ -87,7 +113,7 @@ def build_slug_map(articles: dict[str, str]) -> dict[str, str]:
 
     Obsidian resolves [[link]] using any of: bare filename, path-without-ext, or
     frontmatter title. Match all three so path-style wikilinks like
-    [[brain/people/kristen-wagner]] aren't reported as broken.
+    [[brain/people/alex-example]] aren't reported as broken.
     """
     slug_map = {}
     for path, content in articles.items():
@@ -109,8 +135,15 @@ def build_slug_map(articles: dict[str, str]) -> dict[str, str]:
 
 
 def _wikilink_target(raw: str) -> str:
-    """Strip any |alias and any #heading suffix from a wikilink body."""
-    return raw.split("|", 1)[0].split("#", 1)[0].strip()
+    """Strip any |alias and any #heading suffix from a wikilink body.
+
+    Internal whitespace is collapsed to single spaces: a wikilink that wraps
+    across a newline (common in the prose-wrapped weekly-curation session
+    notes) otherwise carries the newline + indent into the lookup key and
+    never matches, even when the target exists. Obsidian resolves these fine.
+    """
+    target = raw.split("|", 1)[0].split("#", 1)[0]
+    return re.sub(r"\s+", " ", target).strip()
 
 
 _REDIRECT_RE = re.compile(
@@ -123,7 +156,13 @@ def _strip_code(content: str) -> str:
     """Remove fenced code blocks and inline code spans so lint doesn't
     mistake `[[literal]]` examples in code for real wikilinks."""
     content = re.sub(r"```[\s\S]*?```", "", content)
-    content = re.sub(r"`[^`\n]+`", "", content)
+    # Inline code spans may WRAP a line — CommonMark allows it, and the weekly
+    # curation reports quote broken links inside backticks that wrap in prose.
+    # The old `[^`\n]+` excluded newlines, so those leaked through and were
+    # reported as real broken links (a lint report about broken links thereby
+    # generating broken links). Length-bounded so a stray unmatched backtick
+    # can't swallow the rest of the document.
+    content = re.sub(r"`[^`]{1,200}`", "", content)
     return content
 
 
@@ -186,8 +225,7 @@ def check_orphaned_notes(articles: dict[str, str]) -> list[str]:
         if "/" not in path and path in ROOT_META_FILES:
             continue
         # Exclude scaffolding folders
-        first_part = path.split("/", 1)[0]
-        if first_part in EXCLUDED_FROM_CHECKS:
+        if _is_scaffolding(path):
             continue
         # Skip redirect stubs — they intentionally hold no content
         if _is_redirect_stub(content):
@@ -208,8 +246,7 @@ def check_stale_notes(articles: dict[str, str]) -> list[str]:
         if "/" not in path and path in ROOT_META_FILES:
             continue
         # Scaffolding folders skipped here too
-        first_part = path.split("/", 1)[0]
-        if first_part in EXCLUDED_FROM_CHECKS:
+        if _is_scaffolding(path):
             continue
         # Redirect stubs don't need dates
         if _is_redirect_stub(content):
@@ -232,6 +269,54 @@ def check_stale_notes(articles: dict[str, str]) -> list[str]:
     return issues
 
 
+# `work/active/` notes are meant to be current status, not a journal. The rule
+# ("keep under 20 lines — overwrite stale info, don't append forever") is prose
+# in the prompts, and prose alone lets a status note grow into hundreds of lines
+# of dated "Prior Focus" sections nothing ever removes. This is the code
+# backstop for that rule: an instruction the agent follows, plus a
+# deterministic check behind it.
+#
+# Two signals, because length alone is the wrong test: some active notes are
+# long because they are genuinely reference documents (a compliance project
+# carrying a status table and an action plan). Flagging those would create a
+# permanent unclearable red, which is how a linter teaches you to ignore it.
+# So:
+#   - accumulating DATED sections is the actual disease, and is always flagged
+#   - excessive LENGTH is flagged unless the note opts out with
+#     `note-type: reference`, which makes the exemption deliberate and visible
+ACTIVE_NOTE_LINE_LIMIT = 60
+ACTIVE_DATED_SECTION_LIMIT = 3
+_DATED_HEADING_RE = re.compile(r"^#{2,3}\s+.*?20\d{2}-\d{2}", re.MULTILINE)
+_NOTE_TYPE_RE = re.compile(r"^note-type:\s*(\S+)\s*$", re.MULTILINE)
+
+
+def check_active_note_bloat(articles: dict[str, str]) -> list[str]:
+    """Flag work/active notes that have gone back to being append-forever logs."""
+    issues = []
+    for path, content in sorted(articles.items()):
+        if not path.startswith("work/active/"):
+            continue
+        m = _NOTE_TYPE_RE.search(content)
+        is_reference = bool(m and m.group(1).lower() == "reference")
+
+        dated = len(_DATED_HEADING_RE.findall(content))
+        if dated >= ACTIVE_DATED_SECTION_LIMIT:
+            issues.append(
+                f"ACTIVE-NOTE JOURNAL: `{path}` has {dated} dated sections — "
+                f"move the history to `work/archive/{datetime.date.today().year}/"
+                f"{Path(path).stem}-log.md` and keep only current status + open items"
+            )
+
+        lines = len(content.splitlines())
+        if lines > ACTIVE_NOTE_LINE_LIMIT and not is_reference:
+            issues.append(
+                f"ACTIVE-NOTE SIZE: `{path}` is {lines} lines (limit "
+                f"{ACTIVE_NOTE_LINE_LIMIT}) — trim to current status, or add "
+                f"`note-type: reference` if it is genuinely a reference document"
+            )
+    return issues
+
+
 def check_missing_frontmatter(articles: dict[str, str]) -> list[str]:
     # category is optional now — folder encodes the category
     required = {"title", "created", "updated"}
@@ -243,8 +328,7 @@ def check_missing_frontmatter(articles: dict[str, str]) -> list[str]:
         if "/" not in path and path in ROOT_META_FILES:
             continue
         # Skip scaffolding folders
-        first_part = path.split("/", 1)[0]
-        if first_part in EXCLUDED_FROM_CHECKS:
+        if _is_scaffolding(path):
             continue
         # Redirect stubs intentionally hold no content; they're safe to skip
         if _is_redirect_stub(content):
@@ -263,8 +347,10 @@ def check_missing_frontmatter(articles: dict[str, str]) -> list[str]:
 
 # ── Contradiction check — Agent SDK (primary) ─────────────────────────────────
 
-SDK_CONTRADICTION_PROMPT = """\
-You are auditing Zach's personal knowledge base at {vault} for quality issues.
+# Both prompts lead with the pipeline sentinel, so the transcript of the
+# headless session they start is recognisable at rest and never captured.
+SDK_CONTRADICTION_PROMPT = PIPELINE_SENTINEL + """ internal maintenance session.
+You are auditing a personal knowledge base at {vault} for quality issues.
 
 Use Glob and Read tools to examine all articles in:
   wiki/, brain/, patterns/, mistakes/
@@ -311,7 +397,7 @@ async def _check_contradictions_with_sdk() -> str:
 
 # ── Contradiction check — anthropic SDK (fallback) ────────────────────────────
 
-FALLBACK_CONTRADICTION_PROMPT = """\
+FALLBACK_CONTRADICTION_PROMPT = PIPELINE_SENTINEL + """ internal maintenance session.
 Review these knowledge base articles for contradictions, inconsistencies, or outdated claims.
 
 For each contradiction, report:
@@ -368,8 +454,11 @@ def _check_contradictions_with_api(articles: dict[str, str]) -> str:
         return f"ERROR checking contradictions: {e}"
 
 
-def check_contradictions(articles: dict[str, str]) -> list[str]:
+def check_contradictions(articles: dict[str, str], use_api: bool = False) -> list[str]:
     result: str | None = None
+    # Every tier below may start a headless claude that runs SessionStart;
+    # mark it so session-start stays silent for it and it is never flushed.
+    os.environ[PIPELINE_ENV_VAR] = "1"
 
     # Tier 1: Agent SDK (reads vault directly with tools)
     if AGENT_SDK_AVAILABLE:
@@ -381,8 +470,8 @@ def check_contradictions(articles: dict[str, str]) -> list[str]:
                 f"Tier 1 failed ({type(e).__name__}), trying Tier 2...", file=sys.stderr
             )
 
-    # Tier 2: ANTHROPIC_API_KEY
-    if result is None and os.environ.get("ANTHROPIC_API_KEY"):
+    # Tier 2: ANTHROPIC_API_KEY — PAID, so only on an explicit --use-api.
+    if result is None and use_api and os.environ.get("ANTHROPIC_API_KEY"):
         print("Tier 2 — ANTHROPIC_API_KEY", file=sys.stderr)
         result = _check_contradictions_with_api(articles)
 
@@ -417,15 +506,23 @@ def print_report(
     stale: list[str],
     missing_fm: list[str],
     contradictions: list[str],
+    active_bloat: list[str] | None = None,
 ) -> None:
+    active_bloat = active_bloat or []
     total = (
-        len(broken) + len(orphans) + len(stale) + len(missing_fm) + len(contradictions)
+        len(broken)
+        + len(orphans)
+        + len(stale)
+        + len(missing_fm)
+        + len(contradictions)
+        + len(active_bloat)
     )
     print(f"# Claude Memory Lint Report — {datetime.date.today().isoformat()}")
     print(f"Total issues: {total}\n")
 
     for title, issues in [
         ("Broken Wiki Links", broken),
+        ("Active-Note Bloat (work/active/ is status, not a journal)", active_bloat),
         ("Missing Frontmatter", missing_fm),
         ("Orphaned Notes (no incoming links)", orphans),
         (f"Stale Notes (not updated in {STALE_DAYS}+ days)", stale),
@@ -459,6 +556,10 @@ def main() -> None:
     parser.add_argument(
         "--stale-only", action="store_true", help="Only report stale notes"
     )
+    parser.add_argument(
+        "--use-api", action="store_true",
+        help="Allow the paid Anthropic API tier for --contradictions",
+    )
     args = parser.parse_args()
 
     articles = load_all_articles()
@@ -478,9 +579,10 @@ def main() -> None:
     orphans = check_orphaned_notes(articles)
     stale = check_stale_notes(articles)
     missing_fm = check_missing_frontmatter(articles)
-    contradictions = check_contradictions(articles) if args.contradictions else []
+    contradictions = check_contradictions(articles, use_api=args.use_api) if args.contradictions else []
+    active_bloat = check_active_note_bloat(articles)
 
-    print_report(broken, orphans, stale, missing_fm, contradictions)
+    print_report(broken, orphans, stale, missing_fm, contradictions, active_bloat)
 
 
 if __name__ == "__main__":

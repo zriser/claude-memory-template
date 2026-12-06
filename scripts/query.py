@@ -4,13 +4,16 @@ query.py — Ask questions against the knowledge base.
 
 Primary:  claude_agent_sdk  — agent searches the vault using Glob/Grep/Read
           tools and answers directly (no API key required).
-Fallback: anthropic SDK     — keyword search + direct synthesis (requires ANTHROPIC_API_KEY).
+Fallback: anthropic SDK     — keyword search + direct synthesis (PAID; only with
+          --use-api and ANTHROPIC_API_KEY set).
+Last:     claude -p           — keyword search + headless synthesis (subscription).
 
 Usage:
   python3 query.py "What patterns do I use for Flask APIs?"
   python3 query.py "What mistakes have I made with Docker?" --file-back
   python3 query.py --interactive
   python3 query.py --list
+  python3 query.py "..." --use-api      # allow the paid API tier
 """
 
 import asyncio
@@ -23,7 +26,12 @@ import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from utils import call_claude_pipe, AGENT_SDK_AVAILABLE as _SDK_AVAIL  # noqa: E402
+from utils import (  # noqa: E402
+    call_claude_pipe,
+    AGENT_SDK_AVAILABLE as _SDK_AVAIL,
+    PIPELINE_ENV_VAR,
+    PIPELINE_SENTINEL,
+)
 
 VAULT = Path(__file__).parent.parent
 WIKI_DIR = VAULT / "wiki"
@@ -46,7 +54,7 @@ if AGENT_SDK_AVAILABLE:
 
 # ── Agent SDK path (primary) ──────────────────────────────────────────────────
 
-SDK_QUERY_PROMPT = """\
+SDK_QUERY_PROMPT = PIPELINE_SENTINEL + """ internal maintenance session.
 You are querying the user's personal knowledge base stored in {vault}.
 
 The knowledge base is organized as:
@@ -128,7 +136,7 @@ async def _query_with_sdk(question: str, file_back: bool) -> str:
 
 # ── Fallback: keyword search + anthropic SDK ──────────────────────────────────
 
-FALLBACK_QUERY_PROMPT = """\
+FALLBACK_QUERY_PROMPT = PIPELINE_SENTINEL + """ internal maintenance session.
 You are querying the user's personal knowledge base. Use the provided articles to answer \
 his question accurately and concisely.
 
@@ -241,7 +249,11 @@ def _query_with_api(question: str, file_back: bool) -> str | None:
 # ── Dispatcher ─────────────────────────────────────────────────────────────────
 
 
-def run_query(question: str, file_back: bool) -> str | None:
+def run_query(question: str, file_back: bool, use_api: bool = False) -> str | None:
+    # Every tier below may start a headless claude that runs SessionStart;
+    # mark it so session-start stays silent and it is never flushed. Here and
+    # not in main(), so interactive mode is covered too.
+    os.environ[PIPELINE_ENV_VAR] = "1"
     # Tier 1: Agent SDK (searches vault with file tools)
     if AGENT_SDK_AVAILABLE:
         print("Tier 1 — Claude Agent SDK (subscription credentials)\n", flush=True)
@@ -250,8 +262,9 @@ def run_query(question: str, file_back: bool) -> str | None:
         except Exception as e:
             print(f"Tier 1 failed ({type(e).__name__}), trying Tier 2...", flush=True)
 
-    # Tier 2: ANTHROPIC_API_KEY (keyword search + API synthesis)
-    if os.environ.get("ANTHROPIC_API_KEY"):
+    # Tier 2: ANTHROPIC_API_KEY (keyword search + API synthesis). PAID, so
+    # only on an explicit --use-api, never because a key sits in the shell.
+    if use_api and os.environ.get("ANTHROPIC_API_KEY"):
         print("Tier 2 — ANTHROPIC_API_KEY\n", flush=True)
         result = _query_with_api(question, file_back)
         if result and not result.startswith("ERROR"):
@@ -275,7 +288,7 @@ def run_query(question: str, file_back: bool) -> str | None:
 # ── Interactive mode ───────────────────────────────────────────────────────────
 
 
-def interactive_mode() -> None:
+def interactive_mode(use_api: bool = False) -> None:
     print("Claude Memory Query — interactive mode")
     print("Commands: 'quit' to exit, 'save' to save last answer to wiki\n")
     last_question = last_answer = ""
@@ -295,7 +308,7 @@ def interactive_mode() -> None:
             _save_answer_to_wiki(last_question, last_answer)
             continue
 
-        answer = run_query(question, file_back=False)
+        answer = run_query(question, file_back=False, use_api=use_api)
         if answer:
             print(f"\n{answer}")
             last_question = question
@@ -317,10 +330,14 @@ def main() -> None:
     parser.add_argument(
         "--list", action="store_true", help="List all articles in the vault"
     )
+    parser.add_argument(
+        "--use-api", action="store_true",
+        help="Allow the paid Anthropic API tier (needs ANTHROPIC_API_KEY)",
+    )
     args = parser.parse_args()
 
     if args.interactive:
-        interactive_mode()
+        interactive_mode(use_api=args.use_api)
         return
 
     if args.list:
@@ -334,7 +351,7 @@ def main() -> None:
         parser.print_help()
         sys.exit(1)
 
-    answer = run_query(args.question, file_back=args.file_back)
+    answer = run_query(args.question, file_back=args.file_back, use_api=args.use_api)
     if answer:
         print(answer)
 

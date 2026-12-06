@@ -1,95 +1,110 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Manual capture of the most recent Claude Code transcript.
 #
-# Use this when Windows Claude Desktop app doesn't fire SessionEnd hooks,
-# or any time you want to force-capture before a hook would naturally run.
+# You rarely need this: the 30-minute sweep timer captures every idle session
+# on its own. Use it to force an immediate flush instead of waiting, or on a
+# surface that doesn't fire SessionEnd hooks.
 #
 # Usage:
-#   bash ~/claude-memory/scripts/capture-latest.sh           (auto: newest across Win + WSL + Cowork)
-#   bash ~/claude-memory/scripts/capture-latest.sh --windows (force Windows Claude Code transcript dir)
-#   bash ~/claude-memory/scripts/capture-latest.sh --wsl     (force WSL Claude Code transcript dir)
-#   bash ~/claude-memory/scripts/capture-latest.sh --cowork  (force Cowork session transcript dir)
+#   bash scripts/capture-latest.sh              newest transcript across every configured root
+#   bash scripts/capture-latest.sh --cowork     newest Cowork session (needs CLAUDE_MEMORY_COWORK_ROOT)
+#   bash scripts/capture-latest.sh --root DIR   newest transcript under DIR (e.g. a Windows-side
+#                                               /mnt/c/Users/<you>/.claude/projects)
 #
-# Fully close your Claude Code session before running, or subscription auth
-# will 401 with concurrent-session rejection. This script unsets
-# ANTHROPIC_API_KEY so a lingering key in bashrc doesn't burn pay-per-token
-# dollars by accident.
+# The roots come from scripts/utils.py (`utils.py --roots`), so this, the sweep
+# and the gap check always agree on where transcripts live. Configure extra
+# roots with CLAUDE_MEMORY_EXTRA_TRANSCRIPT_ROOTS (see README "Configuration").
 #
-# Configurable:
-#   WIN_USER           — Windows username (default: $USER from WSL)
-#   CLAUDE_MEMORY_DIR  — vault path (default: ~/claude-memory)
-#   CLAUDE_MEMORY_VENV — venv path  (default: ~/.venvs/claude-memory)
+# Prefer closing the Claude Code session first: subscription auth can reject a
+# concurrent headless call. This script unsets ANTHROPIC_API_KEY so a key left
+# in your shell profile never silently bills pay-per-token.
+#
+# Python: $CLAUDE_MEMORY_PYTHON, else the vault's .venv, else python3.
+# Portable: no GNU-only find/stat flags (works on Linux, WSL and macOS).
 
 set -u
 
+VAULT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -n "${CLAUDE_MEMORY_PYTHON:-}" ]; then
+    PY="$CLAUDE_MEMORY_PYTHON"
+elif [ -x "$VAULT/.venv/bin/python" ]; then
+    PY="$VAULT/.venv/bin/python"
+else
+    PY="python3"
+fi
+
 MODE="${1:---auto}"
-
-WIN_USER="${WIN_USER:-$USER}"
-CLAUDE_MEMORY_DIR="${CLAUDE_MEMORY_DIR:-$HOME/claude-memory}"
-CLAUDE_MEMORY_VENV="${CLAUDE_MEMORY_VENV:-$HOME/.venvs/claude-memory}"
-
-WIN_PROJECTS="/mnt/c/Users/${WIN_USER}/.claude/projects"
-WSL_PROJECTS="$HOME/.claude/projects"
-# Cowork (Claude Desktop's Cowork mode) stores .jsonl transcripts under the
-# MSIX-redirected AppData path, nested ~6 levels deep inside per-session dirs.
-# The Claude_pzs8sxrjxfjjc package ID is the app's identity and is stable
-# across installs.
-COWORK_PROJECTS_ROOT="/mnt/c/Users/${WIN_USER}/AppData/Local/Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude/local-agent-mode-sessions"
-
-# Claude Code projects keep transcripts at fixed depth — shallow search avoids
-# walking unrelated trees.
-find_latest_shallow() {
-    find "$@" -maxdepth 2 -name "*.jsonl" ! -path "*/subagents/*" \
-        -printf "%T@ %p\n" 2>/dev/null
-}
-# Cowork nests transcripts deeper; let find walk the full tree.
-find_latest_deep() {
-    find "$@" -name "*.jsonl" ! -path "*/subagents/*" \
-        -printf "%T@ %p\n" 2>/dev/null
-}
-
 case "$MODE" in
-    --windows)
-        TRANSCRIPT=$(find_latest_shallow "$WIN_PROJECTS" | sort -n | tail -1 | cut -d" " -f2-)
-        ;;
-    --wsl)
-        TRANSCRIPT=$(find_latest_shallow "$WSL_PROJECTS" | sort -n | tail -1 | cut -d" " -f2-)
+    --auto)
+        ROOTS=$("$PY" "$VAULT/scripts/utils.py" --roots)
+        DEEP=$("$PY" "$VAULT/scripts/utils.py" --cowork-root)
         ;;
     --cowork)
-        TRANSCRIPT=$(find_latest_deep "$COWORK_PROJECTS_ROOT" | sort -n | tail -1 | cut -d" " -f2-)
+        ROOTS=""
+        DEEP=$("$PY" "$VAULT/scripts/utils.py" --cowork-root)
+        if [ -z "$DEEP" ]; then
+            echo "CLAUDE_MEMORY_COWORK_ROOT is not set — no Cowork root configured." >&2
+            exit 1
+        fi
         ;;
-    --auto)
-        TRANSCRIPT=$( { find_latest_shallow "$WIN_PROJECTS" "$WSL_PROJECTS"; find_latest_deep "$COWORK_PROJECTS_ROOT"; } | sort -n | tail -1 | cut -d" " -f2-)
+    --root)
+        if [ -z "${2:-}" ]; then
+            echo "Usage: $0 --root DIR" >&2
+            exit 1
+        fi
+        ROOTS="$2"
+        DEEP=""
         ;;
     *)
-        echo "Usage: $0 [--windows|--wsl|--cowork|--auto]"
+        echo "Usage: $0 [--auto | --cowork | --root DIR]" >&2
         exit 1
         ;;
 esac
+
+# Newest *.jsonl: projects roots at fixed depth (<root>/<project>/<id>.jsonl,
+# which skips subagent transcripts); the Cowork root walked fully, minus its
+# nested .claude/ and subagents/ trees.
+TRANSCRIPT=$(ROOTS="$ROOTS" DEEP="$DEEP" "$PY" - <<'PYEOF'
+import os
+from pathlib import Path
+
+cands = []
+for r in filter(None, os.environ.get("ROOTS", "").splitlines()):
+    root = Path(r)
+    if root.is_dir():
+        cands += [p for p in root.glob("*/*.jsonl") if p.is_file()]
+deep = os.environ.get("DEEP", "").strip()
+if deep and Path(deep).is_dir():
+    cands += [p for p in Path(deep).rglob("*.jsonl")
+              if "subagents" not in p.parts and ".claude" not in p.parts]
+if cands:
+    print(max(cands, key=lambda p: p.stat().st_mtime))
+PYEOF
+)
 
 if [ -z "$TRANSCRIPT" ]; then
     echo "No transcripts found."
     exit 1
 fi
 
-SIZE=$(du -h "$TRANSCRIPT" | cut -f1)
-MTIME=$(stat -c %y "$TRANSCRIPT" | cut -d. -f1)
-NAME=$(basename "$TRANSCRIPT")
+INFO=$("$PY" -c 'import os, sys, time
+p = sys.argv[1]; st = os.stat(p)
+print(f"{st.st_size // 1024} KB, modified {time.strftime(\"%Y-%m-%d %H:%M:%S\", time.localtime(st.st_mtime))}")' "$TRANSCRIPT")
 
-echo "Processing: $NAME"
+echo "Processing: $(basename "$TRANSCRIPT")"
 echo "Location:   $TRANSCRIPT"
-echo "Size:       $SIZE"
-echo "Modified:   $MTIME"
+echo "Size/mtime: $INFO"
 echo ""
 
-# Back up the transcript (PreCompact equivalent — capture raw before flushing).
-BACKUP="$CLAUDE_MEMORY_DIR/sessions/backup-$(date +%Y%m%d-%H%M%S).jsonl"
+# Back up the transcript (PreCompact equivalent — keep the raw file before flushing).
+mkdir -p "$VAULT/sessions"
+BACKUP="$VAULT/sessions/backup-$(date +%Y%m%d-%H%M%S).jsonl"
 cp "$TRANSCRIPT" "$BACKUP" 2>/dev/null && echo "Backup:     $(basename "$BACKUP")"
 echo ""
 
-# Prefer subscription auth (free) — safe because caller has closed the session.
+# Subscription auth only — the paid tier is opt-in (flush.py --use-api).
 unset ANTHROPIC_API_KEY
 
-echo "Running flush.py (subscription auth, \$0)..."
+echo "Running flush.py (subscription auth)..."
 echo ""
-"$CLAUDE_MEMORY_VENV/bin/python" "$CLAUDE_MEMORY_DIR/scripts/flush.py" "$TRANSCRIPT"
+"$PY" "$VAULT/scripts/flush.py" "$TRANSCRIPT" </dev/null
