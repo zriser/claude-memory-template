@@ -189,9 +189,9 @@ try, in order:
 | 2 | Anthropic API (`anthropic`), **only with `--use-api`** and `ANTHROPIC_API_KEY` set | pay per token |
 | 3 | `claude -p` (headless Claude Code) | your subscription |
 
-Flush, compile and curate drop `ANTHROPIC_API_KEY` from their environment
-before starting Claude, so a key in your shell profile is never billed by
-accident. Runs are logged to `sessions/cost.log`, with per-run warn/abort
+Every one of them drops `ANTHROPIC_API_KEY` from its environment before
+starting Claude (Tier 2 gets the key passed explicitly), so a key in your
+shell profile is never billed by accident. Runs are logged to `sessions/cost.log`, with per-run warn/abort
 thresholds. `python3 scripts/utils.py` shows which tiers are available.
 
 ## Privacy model
@@ -244,6 +244,7 @@ Settings come from the environment, else from `~/.config/claude-memory/env`
 | `CLAUDE_MEMORY_WORKER_REGISTRY` | off | JSON file of worker session ids, same effect |
 | `CLAUDE_MEMORY_PIPELINE` | — | Set by the pipeline on its own spawns (don't set it yourself) |
 | `FLUSH_NO_COMPILE` | — | Set by the sweep so a batch of flushes doesn't start compiles |
+| `CLAUDE_MEMORY_EMBED_BY_UNIT` | — | Set by the compile unit, which refreshes embeddings itself, so compile doesn't start a second refresh |
 | `CLAUDE_MEMORY_PYTHON` | `.venv/bin/python`, else `python3` | Interpreter for `capture-latest.sh` and the Windows hooks |
 | `CLAUDE_MEMORY_DIR`, `WIN_USER` | `~/claude-memory`, `$USER` | Windows bridge only |
 
@@ -311,7 +312,7 @@ Since the previous version of this template:
 - **Retrieval**: `/recall` with a BM25 keyword leg and an optional Ollama semantic leg; `/pickup`.
 - **Upkeep**: `check-vault-drift.py` (40 KB / 400-character MEMORY.md budget, expired `review-by:`, index drift, uncompiled backlog, dropzone residents), the `archive-mover.py` lifecycle, `curate.py` weekly curation, supersession fields.
 - **Privacy**: the PreToolUse write guard and the pre-commit guard on a BLOCK/WARN denylist that never echoes values; office files gitignored; the reachability-based tier model.
-- **Safety**: pipeline and worker guards against capture feedback loops; the paid API only with `--use-api` (now in every script).
+- **Safety**: pipeline and worker guards against capture feedback loops; the paid API only with `--use-api`, and `ANTHROPIC_API_KEY` never handed to a Claude child process.
 - **Setup**: non-interactive, idempotent `setup-new-vault.sh`; `bootstrap-memory.sh` for new machines; a config file instead of hardcoded paths.
 - Seven subagents, three slash commands and a unittest suite.
 

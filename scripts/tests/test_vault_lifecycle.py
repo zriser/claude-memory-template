@@ -104,6 +104,8 @@ class FreshVault(unittest.TestCase):
         hook = self.vault / ".git" / "hooks" / "pre-commit"
         self.assertTrue(os.access(hook, os.X_OK))
         self.assertIn("precommit-pii-check.sh", hook.read_text())
+        # The wrapper execs the guard directly, so it must stay executable.
+        self.assertTrue(os.access(self.vault / "scripts" / "precommit-pii-check.sh", os.X_OK))
 
     def test_nothing_written_outside_vault_but_config(self):
         made = sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*") if p.is_file())
@@ -230,6 +232,109 @@ class Lifecycle(unittest.TestCase):
         p.write_text(p.read_text().replace("review-by: 2025-02-01\n", ""))
         self.py("check-vault-drift.py")
         self.assertFalse(alert.exists())
+
+
+class SetupOptions(unittest.TestCase):
+    """The options that touch ~/.claude, --update and bootstrap-memory.sh,
+    all under a temp HOME. Each runs twice to prove it is idempotent."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="vault-opts-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        (self.home / ".claude").mkdir(parents=True)
+        self.vault = self.tmp / "vault"
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("CLAUDE_MEMORY_PIPELINE", "CLAUDE_MEMORY_WORKER")}
+        self.env.update({"HOME": str(self.home),
+                         "CLAUDE_MEMORY_CONFIG": str(self.home / ".config/claude-memory/env"),
+                         "CLAUDE_MEMORY_STATE_DIR": str(self.tmp / "state")})
+
+    def setup(self, *opts: str, script: Path | None = None, cwd: Path | None = None):
+        cmd = ["bash", str(script or REPO / "setup-new-vault.sh")]
+        if script is None:
+            cmd += ["--vault", str(self.vault), "--yes"]
+        cmd += ["--no-venv", *opts]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=self.env,
+                           stdin=subprocess.DEVNULL, cwd=str(cwd or self.tmp))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def test_merge_settings_keeps_existing_and_never_duplicates(self):
+        import json
+        settings = self.home / ".claude" / "settings.json"
+        mine = {"model": "example-model", "permissions": {"allow": ["Bash(ls:*)"]},
+                "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo done"}]}],
+                          "SessionStart": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}
+        settings.write_text(json.dumps(mine))
+        self.setup("--merge-settings")
+        self.setup("--merge-settings")
+        s = json.loads(settings.read_text())
+        self.assertEqual(s["model"], "example-model")
+        self.assertEqual(s["permissions"], mine["permissions"])
+        self.assertEqual(s["hooks"]["Stop"], mine["hooks"]["Stop"])
+        self.assertIn("echo hi", json.dumps(s["hooks"]["SessionStart"]))
+        for event in ("SessionStart", "PreCompact", "SessionEnd", "PreToolUse"):
+            ours = [g for g in s["hooks"][event] if str(self.vault) + "/scripts/" in json.dumps(g)]
+            self.assertEqual(len(ours), 1, event)
+        self.assertTrue(list(settings.parent.glob("settings.json.bak-*")))
+
+    def test_links_never_clobber_and_are_idempotent(self):
+        claude_md = self.home / ".claude" / "CLAUDE.md"
+        claude_md.write_text("my own global rules\n")
+        (self.home / ".claude" / "commands").mkdir()
+        own_cmd = self.home / ".claude" / "commands" / "recall.md"
+        own_cmd.write_text("my own recall\n")
+        self.setup("--link-claude-md", "--link-commands")
+        self.setup("--link-claude-md", "--link-commands")
+        self.assertFalse(claude_md.is_symlink())
+        self.assertEqual(claude_md.read_text(), "my own global rules\n")
+        self.assertFalse(own_cmd.is_symlink())
+        self.assertEqual(own_cmd.read_text(), "my own recall\n")
+        pickup = self.home / ".claude" / "commands" / "pickup.md"
+        self.assertTrue(pickup.is_symlink())
+        self.assertEqual(pickup.resolve(), (self.vault / ".claude/commands/pickup.md").resolve())
+        agent = self.home / ".claude" / "agents" / "memory-auditor.md"
+        self.assertTrue(agent.is_symlink())
+        self.assertFalse((self.home / ".claude" / "commands" / "README.md").exists())
+
+    def test_fresh_claude_md_link(self):
+        self.setup("--link-claude-md")
+        link = self.home / ".claude" / "CLAUDE.md"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), (self.vault / "CLAUDE.md").resolve())
+
+    def test_update_refreshes_system_files_and_keeps_notes(self):
+        self.setup()
+        note = self.vault / "brain/decisions/keep-me.md"
+        note.write_text("---\ntitle: keep me\n---\nmine\n")
+        mem = self.vault / "MEMORY.md"
+        mem.write_text(mem.read_text() + "- [keep-me](brain/decisions/keep-me.md) — mine\n")
+        mem_before = mem.read_text()
+        claude_before = (self.vault / "CLAUDE.md").read_text() + "edited\n"
+        (self.vault / "CLAUDE.md").write_text(claude_before)
+        stale = self.vault / "scripts/recall.py"
+        stale.write_text("# an old version\n")
+        self.setup()  # without --update an existing script is left alone
+        self.assertEqual(stale.read_text(), "# an old version\n")
+        self.setup("--update")
+        self.assertEqual(stale.read_bytes(), (REPO / "scripts/recall.py").read_bytes())
+        self.assertEqual(note.read_text(), "---\ntitle: keep me\n---\nmine\n")
+        self.assertEqual(mem.read_text(), mem_before)
+        self.assertEqual((self.vault / "CLAUDE.md").read_text(), claude_before)
+        self.assertIn(str(self.vault), (self.vault / ".claude/commands/recall.md").read_text())
+
+    def test_bootstrap_from_another_directory(self):
+        self.setup()
+        boot = self.vault / "bootstrap-memory.sh"
+        self.assertTrue(boot.exists())
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        before = _snapshot(self.vault)
+        self.setup(script=boot, cwd=elsewhere)
+        self.setup(script=boot, cwd=elsewhere)
+        self.assertEqual(_snapshot(self.vault), before)
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
 
 class TimersAndAudit(unittest.TestCase):

@@ -20,9 +20,9 @@ and returns its findings; record them here if you want a history.
 | 07 | Recursion: pipeline sessions captured by their own hooks | **Fixed.** `CLAUDE_MEMORY_PIPELINE` env var on every spawn plus the `[claude-memory-pipeline]` sentinel as the first line of every pipeline prompt; session-start is silent and flush/sweep skip them (`scripts/tests/test_pipeline_guard.py`). |
 | 08 | MEMORY.md injected with no size limit | **Fixed.** Only the ~4 KB head is injected, the whole brief fits a 9.5 KB budget, and the drift check enforces 40 KB / 400 chars per line. |
 | 09 | `_update_memory()` miscounted lines | **Fixed** (counts every non-blank line). |
-| 10 | `query.py --file-back` write tool not scoped | **Scoped** to `wiki/` in the prompt; the PreToolUse PII guard screens every vault write. |
+| 10 | `query.py --file-back` write tool not scoped | **Open, low.** The prompt tells the agent to write only under `wiki/`, but nothing enforces it: the PreToolUse PII guard screens the agent's Write and Edit calls for secrets, not for location, and the Tier 2/3 fallback saves the answer with a plain Python write that no hook sees. Use `--file-back` only when you want the answer filed. |
 | 11 | Cost check was post-hoc | **Documented.** It gates the *write*, not the spend; the hard bounds are the wall-clock limits and per-sweep cap. |
-| 12 | `claude -p` timeout without a kill on parent exit | **Bounded** by `subprocess.run(timeout=…)` and the flush wall-clock alarm. |
+| 12 | `claude -p` timeout without a kill on parent exit | **Bounded.** `call_claude_pipe` uses `subprocess.run(timeout=…)`, which kills the child on a timeout or on any exception in the parent (including flush's wall-clock `SystemExit`); under systemd, stopping a unit kills its whole cgroup. |
 | 13 | Unsanitized transcript path | **Fixed.** Paths are passed as argv lists, never through a shell; the hook payload is read as JSON on stdin. |
 
 Concurrency: flush, compile, curate and the sweep each take a file lock under
