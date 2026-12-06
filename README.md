@@ -129,8 +129,11 @@ machine, clone your vault and run `bash bootstrap-memory.sh`.
 ### 3. Wire the hooks
 
 Merge `hooks/settings.generated.json` into `~/.claude/settings.json` by hand,
-or rerun setup with `--merge-settings` (it backs the file up first and skips
-any event already wired to this vault). The generic version, with
+or rerun setup with `--merge-settings`. It backs the file up first and keeps
+your other hooks. Hooks from an earlier claude-memory install, such as an old
+vault path, are replaced, and each one is printed. If nothing changed, the
+file isn't rewritten. A malformed `settings.json` is left untouched, with a
+warning. The generic version, with
 `~/claude-memory` paths, is `hooks/settings-snippet.json`:
 
 | Event | Runs |
