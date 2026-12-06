@@ -570,14 +570,17 @@ def call_claude_pipe(prompt: str, timeout: int = 120) -> str | None:
     try:
         # Marked as a pipeline child: it runs the user's SessionStart hook,
         # which must stay silent for it, and flush must never capture it as a
-        # real session.
+        # real session. ANTHROPIC_API_KEY is stripped here, whatever the
+        # caller did, so `claude -p` always bills the subscription.
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        env[PIPELINE_ENV_VAR] = "1"
         result = subprocess.run(
             [cli, "-p", prompt],
             capture_output=True,
             text=True,
             encoding="utf-8",
             timeout=timeout,
-            env={**os.environ, PIPELINE_ENV_VAR: "1"},
+            env=env,
         )
         output = result.stdout.strip()
         if result.returncode != 0:

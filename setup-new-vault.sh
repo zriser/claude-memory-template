@@ -19,8 +19,9 @@
 #   --link-claude-md    symlink ~/.claude/CLAUDE.md → <vault>/CLAUDE.md (if absent)
 #   --link-commands     symlink each vault command and agent into ~/.claude/{commands,agents}/
 #                       (never replaces an existing file)
-#   --merge-settings    add the vault's hooks to ~/.claude/settings.json (backup first;
-#                       events that already run a vault script are left alone)
+#   --merge-settings    add the vault's hooks to ~/.claude/settings.json (backup
+#                       first; earlier entries for the same vault scripts, even
+#                       from an old vault path, are replaced, never duplicated)
 #   --install-timers    run scripts/install-timers.sh at the end
 #
 # Nothing here pushes anywhere or creates remote repos.
@@ -56,7 +57,7 @@ while [ $# -gt 0 ]; do
     --link-commands) LINK_COMMANDS=1; shift ;;
     --merge-settings) MERGE_SETTINGS=1; shift ;;
     --install-timers) INSTALL_TIMERS=1; shift ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) die "Unknown option: $1 (see --help)" ;;
   esac
 done
@@ -78,9 +79,17 @@ echo "claude-memory · vault setup"
 
 if [ -z "$VAULT" ]; then ask VAULT "Vault location" "$SOURCE"; fi
 VAULT="${VAULT/#\~/$HOME}"
+check_vault_path() {  # hooks, sed and systemd units can't carry these safely
+  case "$1" in
+    *" "*|*"&"*|*"|"*|*$'\n'*|*$'\t'*)
+      die "The vault path must not contain spaces, tabs, '&', '|' or newlines: $1" ;;
+  esac
+}
+check_vault_path "$VAULT"   # before mkdir, so a bad path creates nothing
 mkdir -p "$VAULT"
 VAULT="$(cd "$VAULT" && pwd)"
-case "$VAULT" in *" "*) die "The vault path must not contain spaces (hooks and systemd units can't quote it)";; esac
+check_vault_path "$VAULT"   # again after resolving symlinks
+VAULT_SED="$(printf '%s' "$VAULT" | sed -e 's/[\\&|]/\\&/g')"
 if [ -z "$OWNER" ] && [ "$YES" = 0 ]; then ask OWNER "Your name (for CLAUDE.md; blank to fill in later)" ""; fi
 
 # ── Platform + Python ──────────────────────────────────────────────────────────
@@ -162,7 +171,7 @@ if [ "$VAULT" != "$HOME/claude-memory" ]; then
     [ -f "$_f" ] || continue
     if grep -q '~/claude-memory' "$_f"; then
       _tmp="$(mktemp)"
-      sed "s|~/claude-memory|$VAULT|g" "$_f" > "$_tmp" && cat "$_tmp" > "$_f" && rm -f "$_tmp"
+      sed "s|~/claude-memory|$VAULT_SED|g" "$_f" > "$_tmp" && cat "$_tmp" > "$_f" && rm -f "$_tmp"
       ok "commands: $(basename "$_f") → $VAULT"
     fi
   done
@@ -443,25 +452,72 @@ ok "hooks/settings.generated.json (your paths)"
 SETTINGS="$HOME/.claude/settings.json"
 if [ "$MERGE_SETTINGS" = 1 ] || { [ "$YES" = 0 ] && yesno "  Merge these hooks into $SETTINGS now (a backup is made)?"; }; then
   mkdir -p "$HOME/.claude"
-  "$PYTHON" - "$SETTINGS" "$GEN" "$VAULT" <<'PYEOF'
-import json, os, shutil, sys, time
-settings, gen, vault = sys.argv[1:4]
-s = {}
+  "$PYTHON" - "$SETTINGS" "$GEN" <<'PYEOF'
+import json, os, re, shutil, sys, tempfile, time
+settings, gen = sys.argv[1:3]
+new_hooks = json.load(open(gen, encoding="utf-8"))["hooks"]
+
+s, before = {}, None
+backup = f"{settings}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
 if os.path.exists(settings):
-    shutil.copy2(settings, f"{settings}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-    s = json.load(open(settings, encoding="utf-8"))
+    try:
+        with open(settings, encoding="utf-8") as f:
+            s = json.load(f)
+        if not isinstance(s, dict):
+            raise ValueError("top level is not a JSON object")
+        before = json.loads(json.dumps(s))
+    except ValueError as e:
+        shutil.copy2(settings, backup)
+        where = f" (line {e.lineno})" if hasattr(e, "lineno") else ""
+        print(f"  ⚠  {settings} is not valid JSON{where} — left unchanged (copy: {backup}).")
+        print(f"     Fix it, then rerun with --merge-settings, or merge {gen} by hand.")
+        sys.exit(0)
+
+def script_names(groups):
+    """The vault scripts a list of hook groups runs (e.g. flush.py)."""
+    text = json.dumps(groups)
+    return set(re.findall(r"/scripts/([\w.-]+\.(?:py|sh))", text))
+
 hooks = s.setdefault("hooks", {})
-added = []
-for event, groups in json.load(open(gen, encoding="utf-8"))["hooks"].items():
-    existing = json.dumps(hooks.get(event, []))
-    if vault + "/scripts/" in existing:
-        continue  # this vault is already wired for this event
-    hooks.setdefault(event, []).extend(groups)
-    added.append(event)
-with open(settings, "w", encoding="utf-8") as f:
+replaced, added = [], []
+for event, groups in new_hooks.items():
+    ours = script_names(groups)
+    kept, dropped = [], 0
+    for g in hooks.get(event, []):
+        entries = g.get("hooks", []) if isinstance(g, dict) else []
+        # A hook entry is this vault's (from this or a previous vault path)
+        # when its command runs one of the same vault scripts.
+        mine = [h for h in entries
+                if isinstance(h, dict) and script_names([h.get("command", "")]) & ours]
+        if not mine:
+            kept.append(g)
+            continue
+        dropped += len(mine)
+        rest = [h for h in entries if h not in mine]
+        if rest:
+            kept.append({**g, "hooks": rest})
+    hooks[event] = kept + groups
+    (replaced if dropped else added).append(event)
+
+if s == before:
+    print("  ✓ merged: nothing new (already wired)")
+    sys.exit(0)
+if before is not None:
+    shutil.copy2(settings, backup)
+d = os.path.dirname(settings) or "."
+fd, tmp = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=d)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
     json.dump(s, f, indent=2)
     f.write("\n")
-print("  ✓ merged: " + (", ".join(added) if added else "nothing new (already wired)"))
+if os.path.exists(settings):
+    shutil.copymode(settings, tmp)
+os.replace(tmp, settings)  # atomic: a crash never leaves a half-written file
+msg = []
+if added:
+    msg.append("added " + ", ".join(added))
+if replaced:
+    msg.append("replaced this vault's earlier hooks for " + ", ".join(replaced))
+print("  ✓ merged: " + "; ".join(msg))
 PYEOF
 else
   note "settings merge (do it by hand from hooks/settings.generated.json, or rerun with --merge-settings)"
