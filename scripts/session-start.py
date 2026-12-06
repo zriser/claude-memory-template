@@ -3,8 +3,9 @@
 session-start.py — Called by the SessionStart hook.
 
 Injects the vault's working context into a new Claude Code session, in this
-order (alerts and the pickup count are never trimmed; the rest is shrunk,
-least load-bearing first, until the whole fits the budget):
+order (the rest is shrunk, least load-bearing first, until the whole fits the
+budget; alerts and the pickup count are cut only if they alone exceed it, and
+then last):
 
   1. ⚠ Pipeline alerts      — every ALERT-*.md at the vault root (capture gap,
                                compile failure, vault drift, ...)
@@ -100,8 +101,8 @@ PRUNE_DAILY_DAYS = _env_int("CLAUDE_MEMORY_PRUNE_DAILY_DAYS", 60)
 # Claude Code replaces hook context over 10,000 chars with a file path and a
 # 2KB preview. Stay under it with room for the "# Claude Memory Context" header.
 CONTEXT_BUDGET = _env_int("CLAUDE_MEMORY_CONTEXT_BUDGET", 9500)
-# Shrunk first-to-last when over budget; alerts and the resume nudge are never
-# trimmed.
+# Shrunk first-to-last when over budget. Alerts and the resume nudge are cut
+# only if they alone exceed the budget, and then last (see _fit_budget).
 TRIM_ORDER = (
     "## Active Projects",
     "## Recent Session Logs",
@@ -322,27 +323,59 @@ def rotate_session_backups(max_age_days: int = BACKUP_KEEP_DAYS) -> None:
             pass
 
 
+def _committed_unchanged(paths_under: str) -> set[str] | None:
+    """Vault-relative paths under `paths_under` that HEAD has and that have no
+    staged or unstaged change against it. None when the vault isn't a git repo
+    (or git fails), which the caller treats as "delete nothing"."""
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(VAULT), *args], capture_output=True,
+                              text=True, timeout=5)
+    try:
+        top = git("rev-parse", "--show-toplevel")
+        if top.returncode != 0 or Path(top.stdout.strip()).resolve() != VAULT.resolve():
+            return None
+        tree = git("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", paths_under)
+        changed = git("diff", "--name-only", "-z", "HEAD", "--", paths_under)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if tree.returncode != 0 or changed.returncode != 0:
+        return None
+    return set(filter(None, tree.stdout.split("\0"))) - set(filter(None, changed.stdout.split("\0")))
+
+
 def prune_compiled_daily_logs(max_age_days: int = PRUNE_DAILY_DAYS) -> None:
     """Delete daily/*.md files older than max_age_days that compile.py marked done.
 
     Daily logs are a pipeline intermediate — once compiled, their content lives
-    in wiki/brain/patterns/mistakes notes, and git history keeps the log itself
-    (the nightly/weekly commit runs long before 60 days). Only logs whose
-    frontmatter says `compiled: true` are touched. 0 disables pruning.
+    in wiki/brain/patterns/mistakes notes. Only logs whose frontmatter says
+    `compiled: true` AND that git has committed with unchanged content are
+    deleted, so the text always survives in git history. Outside a git repo, or
+    if git fails, nothing is deleted. 0 disables pruning.
     """
     if max_age_days <= 0 or not DAILY_DIR.exists():
         return
     cutoff = datetime.datetime.now().timestamp() - max_age_days * 86400
+    candidates = []
     for log in DAILY_DIR.glob("*.md"):
         try:
             if log.stat().st_mtime >= cutoff:
                 continue
             head = log.read_text(encoding="utf-8")[:300]
-            if not head.startswith("---") or "\ncompiled: true\n" not in head:
-                continue
-            log.unlink()
         except OSError:
-            pass
+            continue
+        if head.startswith("---") and "\ncompiled: true\n" in head:
+            candidates.append(log)
+    if not candidates:
+        return
+    safe = _committed_unchanged("daily")
+    if safe is None:
+        return
+    for log in candidates:
+        if log.relative_to(VAULT).as_posix() in safe:
+            try:
+                log.unlink()
+            except OSError:
+                pass
 
 
 def get_alerts() -> str:
@@ -473,31 +506,66 @@ def _fit_budget(sections: list[str], budget: int | None = None) -> str:
     """Join sections, shrinking the least load-bearing ones until the whole fits
     the budget. Over Claude Code's inline limit the entire output is swapped for
     a short preview, so everything after the first ~2 KB would be silently
-    dropped from every session."""
+    dropped from every session.
+
+    Pass 1 shrinks the TRIM_ORDER sections, first to last; a section is only
+    replaced by an "omitted" line when that line is shorter than the section.
+    Pass 2 runs only if the remaining sections (alerts, resume, urgent items,
+    vault status) still don't fit: it truncates from the lowest priority (the
+    end of the list) upward, alerts last, each with a marker. A final byte cap
+    guarantees the result never exceeds the budget.
+    """
     budget = CONTEXT_BUDGET if budget is None else budget
     sep = "\n\n---\n\n"
+    marker_bytes = len(TRIM_MARKER.encode("utf-8"))
+    parts = list(sections)
 
-    def size(parts: list[str]) -> int:
+    def nbytes(s: str) -> int:
         # Bytes, not chars: the context is dense with —, · and ⚠, and whether
         # the host limit counts bytes or code points is unverified. Bytes are
         # the safe side.
-        return len(sep.join(parts).encode("utf-8"))
+        return len(s.encode("utf-8"))
 
-    over = size(sections) - budget
+    def size() -> int:
+        return nbytes(sep.join(p for p in parts if p is not None))
+
+    def cut(s: str, max_bytes: int) -> str:
+        return s.encode("utf-8")[:max(0, max_bytes)].decode("utf-8", "ignore")
+
+    # Pass 1: the trimmable sections, least load-bearing first.
     for prefix in TRIM_ORDER:
+        over = size() - budget
         if over <= 0:
             break
-        for i, s in enumerate(sections):
-            if not s.startswith(prefix):
+        for i, s in enumerate(parts):
+            if s is None or not s.startswith(prefix):
                 continue
-            keep = len(s) - over - len(TRIM_MARKER)
-            if keep < 200:
-                sections[i] = f"{prefix} — omitted to fit the session-start budget"
+            keep = nbytes(s) - over - marker_bytes
+            if keep >= 200:
+                parts[i] = cut(s, keep) + TRIM_MARKER
             else:
-                sections[i] = s[:keep] + TRIM_MARKER
-            over = size(sections) - budget
+                omitted = f"{prefix} — omitted to fit the session-start budget"
+                if nbytes(omitted) < nbytes(s):
+                    parts[i] = omitted
             break
-    return sep.join(sections)
+
+    # Pass 2: the never-trimmed sections alone are over budget. Truncate from
+    # the end (lowest priority) so the alerts at the top survive longest.
+    for i in reversed(range(len(parts))):
+        over = size() - budget
+        if over <= 0:
+            break
+        s = parts[i]
+        if s is None:
+            continue
+        keep = nbytes(s) - over - marker_bytes
+        parts[i] = cut(s, keep) + TRIM_MARKER if keep >= 80 else None
+
+    out = sep.join(p for p in parts if p is not None)
+    if nbytes(out) > budget:  # only reachable with a budget of a few bytes
+        out = cut(out, budget - marker_bytes) + TRIM_MARKER
+        out = cut(out, budget)
+    return out
 
 
 def _emit(context: str) -> None:
