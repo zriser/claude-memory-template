@@ -1,0 +1,49 @@
+# PII denylist TEMPLATE — copy to .pii-denylist on a new clone:
+#     cp .pii-denylist.example .pii-denylist
+#
+# The real .pii-denylist is GITIGNORED, because the sensitive VALUES it screens
+# for must not themselves be tracked. This template carries only generic
+# credential SHAPES and the section structure — no names, no figures, no live
+# tokens — so it is safe to track and travels with the repo.
+#
+# Format: one extended regex per line. '#' comments allowed. Whole line is the
+# pattern — no inline comments.
+#
+# TWO SECTIONS, read by scripts/precommit-pii-check.sh (commit time) and
+# scripts/pretooluse-pii-guard.py (write time, before a file is written):
+#
+#   ## BLOCK — refuses the commit. Credential shapes and live tokens, where
+#              rotation is the only real remedy and the patterns are precise
+#              enough that false positives are rare.
+#   ## WARN  — prints an advisory and lets the commit through. Comp figures and
+#              contact details, which false-positive on ordinary writing. The
+#              remedy there is a quiet edit, not an emergency.
+#
+# Patterns appearing before the first marker default to BLOCK.
+#
+# IMPORTANT: a denylist with no '## ' marker is treated as all-BLOCK — every
+# comp pattern will refuse commits. If your guard is nagging on comp phrasing,
+# add the markers below to the file you already have.
+#
+# Add real values (a person's identifiers, a specific issued token) to your
+# LOCAL .pii-denylist only — never to this template.
+
+## BLOCK
+
+# SSN format
+[0-9]{3}-[0-9]{2}-[0-9]{4}
+
+# Credential shapes — these are what catch a genuinely NEW secret; a value
+# denylist structurally cannot. Extend this list as new services are adopted.
+sk-ant-[A-Za-z0-9_-]{10,}
+AKIA[0-9A-Z]{16}
+ghp_[A-Za-z0-9]{20,}
+gho_[A-Za-z0-9]{20,}
+github_pat_[A-Za-z0-9_]{20,}
+xox[baprs]-[A-Za-z0-9-]{10,}
+-----BEGIN [A-Z ]*PRIVATE KEY-----
+
+## WARN
+
+# Comp figures tied to offers/payroll (also catches flush re-capture phrasing)
+(salary|base|offer|comp(ensation)?) (of |at |is |= ?)\$[0-9]{2,3}[,.]?[0-9]{0,3}[Kk]?

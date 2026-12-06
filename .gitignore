@@ -1,7 +1,74 @@
+# ---------------------------------------------------------------------------
+# Transcripts and pipeline output
+# ---------------------------------------------------------------------------
 # Transcript backups — large and potentially sensitive
 sessions/*.jsonl
 sessions/backup-*
+# Logs stay on disk for debugging, but flush/sweep rewrite them every 30 min:
+# tracking them keeps the tree dirty forever, and a failed commit's stderr
+# would be committed.
+sessions/*.log
+# The Tier 1 CLI debug dump: rewritten every run, echoes prompt and file
+# content the PII guard never screened. Whole directory — the CLI also drops a
+# `latest` symlink beside the file.
+sessions/cli-debug/
+# Transient pipeline alerts (written by the checkers, auto-removed when healthy)
+ALERT-*.md
+# lint.py HTML reports
+report-*.html
+# Generated embedding vector store (regenerable by embed.py)
+.embeddings.db
 
+# ---------------------------------------------------------------------------
+# Secrets and privacy
+# ---------------------------------------------------------------------------
+.env
+.env.*
+# The real PII denylist: the screened-for values must not be tracked.
+# The tracked .pii-denylist.example is the starting point.
+.pii-denylist
+
+# setup-new-vault.sh's rendered hooks snippet (this machine's paths)
+hooks/settings.generated.json
+
+# Office documents — keep them out by default.
+#
+# The pre-commit guard greps text. A .docx/.xlsx/.pptx is a zip, so its
+# contents are compressed and no denylist pattern can ever match them: every
+# office file committed would go in unscreened. Documents never entering is
+# cheaper than teaching the guard to unzip, and this repo holds markdown —
+# your document store is the system of record for documents.
+#
+# gitignore only affects UNTRACKED files. To track one deliberately:
+# `git add -f <path>`, knowing it won't be screened.
+*.docx
+*.xlsx
+*.pptx
+*.doc
+*.xls
+*.ppt
+# Office lock/owner files (created while a document is open)
+~$*
+
+# ---------------------------------------------------------------------------
+# dropzone/ (transit folder; tracked so a phone or another machine can fetch it)
+# ---------------------------------------------------------------------------
+# Private tier — handoff files that must never be committed.
+dropzone/private/
+# Staged repos are tracked, but not their build output.
+dropzone/*/node_modules/
+dropzone/*/data/
+dropzone/*/.env
+# VM appliance images are GB-scale and GitHub rejects files over 100 MB.
+*.ova
+*.vmdk
+*.vhd
+*.vhdx
+*.qcow2
+
+# ---------------------------------------------------------------------------
+# Tooling
+# ---------------------------------------------------------------------------
 # Python
 .venv/
 __pycache__/
@@ -9,10 +76,6 @@ __pycache__/
 *.pyo
 *.pyd
 .Python
-
-# Environment / secrets
-.env
-.env.*
 
 # OS
 .DS_Store
@@ -23,5 +86,11 @@ Thumbs.db
 *.swp
 *.swo
 
-# Logs (keep flush.log and compile.log — they're useful for debugging)
-# sessions/*.log  # ← intentionally tracked
+# Obsidian per-user UI state and caches (plugin-list configs stay tracked)
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/graph.json
+.obsidian/cache
+# Community-plugin install folders (machine-specific; community-plugins.json
+# stays tracked so you know what to reinstall)
+.obsidian/plugins/
